@@ -63,7 +63,7 @@ public struct HTMLPreviewView {
 
     private func loadContent(in webView: WKWebView, coordinator: Coordinator) {
         let theme = colorScheme == .dark ? "dark" : "light"
-        guard htmlContent != coordinator.lastHTML || theme != coordinator.lastTheme else { return }
+        guard !htmlContent.utf8.elementsEqual(coordinator.lastHTML.utf8) || theme != coordinator.lastTheme else { return }
         coordinator.lastHTML = htmlContent
         coordinator.lastTheme = theme
         let html = Self.wrapHTML(htmlContent, theme: theme)

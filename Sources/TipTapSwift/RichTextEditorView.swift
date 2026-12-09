@@ -116,6 +116,8 @@ public struct RichTextEditorView {
 
         if coordinator.isEditorReady {
             coordinator.replaceContentIfNeeded(htmlContent, force: contextChanged)
+        } else if coordinator.hasReceivedEditorReady {
+            coordinator.retryInitializeEditorIfNeeded()
         }
     }
 
@@ -123,10 +125,12 @@ public struct RichTextEditorView {
 
     static func escapeForJS(_ string: String) -> String {
         string
-            .replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "'", with: "\\'")
-            .replacingOccurrences(of: "\n", with: "\\n")
-            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\\", with: "\\\\", options: .literal)
+            .replacingOccurrences(of: "'", with: "\\'", options: .literal)
+            .replacingOccurrences(of: "\n", with: "\\n", options: .literal)
+            .replacingOccurrences(of: "\r", with: "\\r", options: .literal)
+            .replacingOccurrences(of: "\u{2028}", with: "\\u2028", options: .literal)
+            .replacingOccurrences(of: "\u{2029}", with: "\\u2029", options: .literal)
     }
 
     // MARK: - Input Accessory View Installation
@@ -181,6 +185,7 @@ public struct RichTextEditorView {
         #endif
         var lastContentFromJS: String = ""
         var isEditorReady = false
+        var hasReceivedEditorReady = false
         var currentTheme: String?
         private var isInitializingEditor = false
         let bridgeGeneration = UUID().uuidString
@@ -221,6 +226,7 @@ public struct RichTextEditorView {
                 guard !isEditorReady, !isInitializingEditor,
                       let payload = message.body as? [String: Any],
                       payload["bridgeGeneration"] as? String == bridgeGeneration else { return }
+                hasReceivedEditorReady = true
                 initializeEditor()
 
             case "editorHeightChanged":
@@ -267,6 +273,11 @@ public struct RichTextEditorView {
             return contentGeneration
         }
 
+        func retryInitializeEditorIfNeeded() {
+            guard hasReceivedEditorReady, !isEditorReady, !isInitializingEditor else { return }
+            initializeEditor()
+        }
+
         private func initializeEditor() {
             guard let webView else { return }
             isInitializingEditor = true
@@ -298,8 +309,13 @@ public struct RichTextEditorView {
         }
 
         func installBridge(in controller: WKUserContentController) {
+            var bridgeSource = "window.__tipTapBridgeGeneration = '\(bridgeGeneration)';"
+            if let placeholder = parent.placeholder {
+                let escapedPlaceholder = RichTextEditorView.escapeForJS(placeholder)
+                bridgeSource += " window.__tipTapPlaceholder = '\(escapedPlaceholder)';"
+            }
             controller.addUserScript(WKUserScript(
-                source: "window.__tipTapBridgeGeneration = '\(bridgeGeneration)';",
+                source: bridgeSource,
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: true
             ))
