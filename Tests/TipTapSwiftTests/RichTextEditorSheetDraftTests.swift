@@ -203,38 +203,54 @@ final class RichTextEditorReadinessTests: XCTestCase {
     @MainActor
     func testBrokenEditorScriptAndInvalidNormalizationKeepDraftForRetry() async throws {
         let store = RichTextEditorSheetDraftStore(htmlContent: "<p>Original</p>")
-        store.beginTrackingEdits()
-        store.syncFromEditor("<p>Unsaved</p>")
-        let ready = expectation(description: "Bundled editor recovered the draft")
-        var failures: [RichTextEditorFailure] = []
+        let context = EditorContext()
+        let ready = expectation(description: "Bundled editor loaded")
+        let edited = expectation(description: "Unsaved edit reached the draft")
         let missingBundle = expectation(description: "Missing JavaScript bundle")
         let invalidHTML = expectation(description: "Invalid HTML returned by initialization")
-        let coordinator = RichTextEditorView(
-            htmlContent: Binding(get: { store.draftHTMLContent }, set: { store.syncFromEditor($0) }),
+        let recovered = expectation(description: "Bundled editor recovered the draft")
+        var readinessCount = 0
+        var failures: [RichTextEditorFailure] = []
+        let mounted = MountedEditorView(RichTextEditorView(
+            htmlContent: Binding(get: { store.draftHTMLContent }, set: { html in
+                let wasEdited = store.hasEdits
+                store.syncFromEditor(html)
+                if !wasEdited && store.hasEdits { edited.fulfill() }
+            }),
+            editorContext: context,
             onEditorFailure: {
                 failures.append($0)
-                (failures.count == 1 ? missingBundle : invalidHTML).fulfill()
+                switch failures.count {
+                case 1: missingBundle.fulfill()
+                case 2: invalidHTML.fulfill()
+                default: XCTFail("Unexpected additional failure")
+                }
             },
             onEditorReady: {
                 store.beginTrackingEdits()
-                ready.fulfill()
+                readinessCount += 1
+                switch readinessCount {
+                case 1: ready.fulfill()
+                case 2: recovered.fulfill()
+                default: XCTFail("Unexpected additional readiness event")
+                }
             }
-        ).makeCoordinator()
-        let configuration = WKWebViewConfiguration()
-        let controller = configuration.userContentController
-        coordinator.installBridge(in: controller)
-        controller.add(coordinator, name: "editorReady")
-        let webView = WKWebView(frame: .zero, configuration: configuration)
-        coordinator.webView = webView
-        webView.navigationDelegate = coordinator
-        defer {
-            controller.removeScriptMessageHandler(forName: "editorReady")
-            webView.stopLoading()
-        }
+        ))
+        defer { mounted.close() }
+        await fulfillment(of: [ready], timeout: 15)
+        let webView = try XCTUnwrap(context.webView)
+        let coordinator = try XCTUnwrap(webView.navigationDelegate as? RichTextEditorView.Coordinator)
+        XCTAssertFalse(store.hasEdits)
+        context.replaceContent(with: "<p>Unsaved</p>")
+        await fulfillment(of: [edited], timeout: 5)
+        XCTAssertEqual(store.commit(), "<p>Unsaved</p>")
+
         webView.loadHTMLString("<div id='editor'></div>", baseURL: nil)
-        await fulfillment(of: [missingBundle], timeout: 5)
+        await fulfillment(of: [missingBundle], timeout: 15)
         XCTAssertFalse(coordinator.isEditorReady)
         XCTAssertEqual(failures, [.initializationFailed])
+        XCTAssertEqual(readinessCount, 1)
+        XCTAssertEqual(store.commit(), "<p>Unsaved</p>")
 
         webView.loadHTMLString("""
             <div id="editor"><div contenteditable="false"></div></div>
@@ -244,16 +260,24 @@ final class RichTextEditorReadinessTests: XCTestCase {
             })
             window.isEditorPageGeneration = () => true
             window.setTheme = window.loadContent = () => {}
-            window.getContent = () => null
+            window.getContent = () => {
+                window.normalizationAttempted = true
+                return null
+            }
             </script>
             """, baseURL: nil)
-        await fulfillment(of: [invalidHTML], timeout: 5)
+        await fulfillment(of: [invalidHTML], timeout: 15)
+        let attempted = try await webView.evaluateJavaScript("window.normalizationAttempted") as? Bool
+        XCTAssertEqual(attempted, true)
         XCTAssertEqual(failures, [.initializationFailed, .initializationFailed])
+        XCTAssertEqual(readinessCount, 1)
         XCTAssertFalse(coordinator.isEditorReady)
         XCTAssertEqual(store.commit(), "<p>Unsaved</p>")
 
         coordinator.loadEditor(in: webView)
-        await fulfillment(of: [ready], timeout: 15)
+        await fulfillment(of: [recovered], timeout: 15)
+        XCTAssertEqual(readinessCount, 2)
+        XCTAssertEqual(failures.count, 2)
         XCTAssertTrue(coordinator.isEditorReady)
         XCTAssertTrue(store.hasEdits)
         XCTAssertEqual(store.commit(), "<p>Unsaved</p>")
