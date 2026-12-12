@@ -175,6 +175,93 @@ import XCTest
 final class RichTextEditorReadinessTests: XCTestCase {
 
     @MainActor
+    func testMissingResourceReportsOnlyForTheCurrentLoad() async {
+        let failed = expectation(description: "Current resource lookup failed")
+        var failures: [RichTextEditorFailure] = []
+        let coordinator = RichTextEditorView(
+            htmlContent: .constant("<p>Draft</p>"),
+            onEditorFailure: {
+                failures.append($0)
+                failed.fulfill()
+            }
+        ).makeCoordinator()
+        let webView = WKWebView(frame: .zero)
+        coordinator.webView = webView
+        coordinator.loadEditor(in: webView, resourceURL: nil)
+        coordinator.webView(webView, didStartProvisionalNavigation: nil)
+        let currentGeneration = coordinator.contentGeneration
+        await Task.yield()
+        XCTAssertTrue(failures.isEmpty)
+        XCTAssertEqual(coordinator.contentGeneration, currentGeneration)
+        coordinator.loadEditor(in: webView, resourceURL: nil)
+        await fulfillment(of: [failed], timeout: 2)
+        XCTAssertEqual(failures, [.editorResourceUnavailable])
+        XCTAssertNotEqual(coordinator.contentGeneration, currentGeneration)
+        XCTAssertFalse(coordinator.isEditorReady)
+    }
+
+    @MainActor
+    func testBrokenEditorScriptAndInvalidNormalizationKeepDraftForRetry() async throws {
+        let store = RichTextEditorSheetDraftStore(htmlContent: "<p>Original</p>")
+        store.beginTrackingEdits()
+        store.syncFromEditor("<p>Unsaved</p>")
+        let ready = expectation(description: "Bundled editor recovered the draft")
+        var failures: [RichTextEditorFailure] = []
+        let missingBundle = expectation(description: "Missing JavaScript bundle")
+        let invalidHTML = expectation(description: "Invalid HTML returned by initialization")
+        let coordinator = RichTextEditorView(
+            htmlContent: Binding(get: { store.draftHTMLContent }, set: { store.syncFromEditor($0) }),
+            onEditorFailure: {
+                failures.append($0)
+                (failures.count == 1 ? missingBundle : invalidHTML).fulfill()
+            },
+            onEditorReady: {
+                store.beginTrackingEdits()
+                ready.fulfill()
+            }
+        ).makeCoordinator()
+        let configuration = WKWebViewConfiguration()
+        let controller = configuration.userContentController
+        coordinator.installBridge(in: controller)
+        controller.add(coordinator, name: "editorReady")
+        let webView = WKWebView(frame: .zero, configuration: configuration)
+        coordinator.webView = webView
+        webView.navigationDelegate = coordinator
+        defer {
+            controller.removeScriptMessageHandler(forName: "editorReady")
+            webView.stopLoading()
+        }
+        webView.loadHTMLString("<div id='editor'></div>", baseURL: nil)
+        await fulfillment(of: [missingBundle], timeout: 5)
+        XCTAssertFalse(coordinator.isEditorReady)
+        XCTAssertEqual(failures, [.initializationFailed])
+
+        webView.loadHTMLString("""
+            <div id="editor"><div contenteditable="false"></div></div>
+            <script>
+            window.requestEditorReady = () => window.webkit.messageHandlers.editorReady.postMessage({
+                bridgeGeneration: window.__tipTapBridgeGeneration, pageGeneration: 'invalid-content'
+            })
+            window.isEditorPageGeneration = () => true
+            window.setTheme = window.loadContent = () => {}
+            window.getContent = () => null
+            </script>
+            """, baseURL: nil)
+        await fulfillment(of: [invalidHTML], timeout: 5)
+        XCTAssertEqual(failures, [.initializationFailed, .initializationFailed])
+        XCTAssertFalse(coordinator.isEditorReady)
+        XCTAssertEqual(store.commit(), "<p>Unsaved</p>")
+
+        coordinator.loadEditor(in: webView)
+        await fulfillment(of: [ready], timeout: 15)
+        XCTAssertTrue(coordinator.isEditorReady)
+        XCTAssertTrue(store.hasEdits)
+        XCTAssertEqual(store.commit(), "<p>Unsaved</p>")
+        let rendered = try await webView.evaluateJavaScript("window.getContent()") as? String
+        XCTAssertEqual(rendered, "<p>Unsaved</p>")
+    }
+
+    @MainActor
     func testHostedEditorLoadsCanonicalEquivalentButByteDistinctNativeBaseline() async throws {
         let ready = expectation(description: "Composed baseline loaded")
         let composed = "<p>\u{304C}</p>"

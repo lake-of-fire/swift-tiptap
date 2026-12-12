@@ -28,6 +28,8 @@ public struct RichTextEditorSheet: View {
     @StateObject private var draftStore: RichTextEditorSheetDraftStore
     @State private var draftTitle: String
     @State private var isEditorReady = false
+    @State private var editorAttempt = UUID()
+    @State private var editorFailure: RichTextEditorFailure?
     @State private var isPresentingDiscardConfirmation = false
     @StateObject private var editorContext = EditorContext()
     @State private var linkURL = ""
@@ -100,25 +102,45 @@ public struct RichTextEditorSheet: View {
 
     @ViewBuilder
     private var editorContent: some View {
+        let attempt = editorAttempt
         ZStack {
             RichTextEditorView(
                 htmlContent: Binding(
                     get: { draftStore.draftHTMLContent },
-                    set: { draftStore.syncFromEditor($0) }
+                    set: { if editorAttempt == attempt { draftStore.syncFromEditor($0) } }
                 ),
                 placeholder: placeholder,
                 editorContext: editorContext,
+                onEditorFailure: { failure in
+                    guard editorAttempt == attempt else { return }
+                    isEditorReady = false
+                    editorFailure = failure
+                },
                 onEditorReady: {
+                    guard editorAttempt == attempt else { return }
+                    editorFailure = nil
                     draftStore.beginTrackingEdits()
                     withAnimation(.easeIn(duration: 0.2)) {
                         isEditorReady = true
                     }
                 }
             )
+            .id(attempt)
             .opacity(isEditorReady ? 1 : 0)
             .allowsHitTesting(isEditorReady)
 
-            if !isEditorReady {
+            if let editorFailure {
+                VStack(spacing: 12) {
+                    Text(editorFailure.localizedDescription)
+                        .multilineTextAlignment(.center)
+                    Button("Try Again") {
+                        editorAttempt = UUID()
+                        self.editorFailure = nil
+                    }
+                    .accessibilityIdentifier("RichTextEditor.Retry")
+                }
+                .padding()
+            } else if !isEditorReady {
                 ProgressView()
                     .tint(.secondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
