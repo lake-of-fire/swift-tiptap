@@ -210,7 +210,12 @@ public struct RichTextEditorView {
         var lastContentFromJS: String = ""
         var isEditorReady = false
         var currentTheme: String?
-        private var isInitializingEditor = false
+        private enum Initialization {
+            case idle
+            case loading
+            case enabling(latestEdit: String?)
+        }
+        private var initialization = Initialization.idle
         private var acceptsEditorReadiness = false
         private var activeNavigation: WKNavigation?
         let bridgeGeneration = UUID().uuidString
@@ -255,25 +260,20 @@ public struct RichTextEditorView {
             case "contentChanged":
                 // Native loads publish normalization through their completion.
                 // Only edits arrive here, potentially while a load is in flight.
-                if isEditorReady,
-                   let payload = message.body as? [String: Any],
-                   payload["bridgeGeneration"] as? String == bridgeGeneration,
-                   payload["contentGeneration"] as? String == contentGeneration,
-                   let html = payload["html"] as? String {
-                    // A binding can change before SwiftUI delivers its next
-                    // representable update. Adopt that native target first,
-                    // instead of overwriting it with an already queued edit.
-                    guard RichTextEditorView.hasIdenticalHTMLBytes(parent.htmlContent, pendingContent ?? lastContentFromJS) else {
-                        replaceContentIfNeeded(parent.htmlContent, force: false)
-                        return
-                    }
-                    pendingContent = nil
-                    lastContentFromJS = html
-                    parent.htmlContent = html
+                guard let payload = message.body as? [String: Any],
+                      payload["bridgeGeneration"] as? String == bridgeGeneration,
+                      payload["contentGeneration"] as? String == contentGeneration,
+                      let html = payload["html"] as? String else { return }
+                if case .enabling = initialization {
+                    // Input can start before WebKit returns the enablement result.
+                    // Each edit is a full snapshot. Publish it after the baseline.
+                    initialization = .enabling(latestEdit: html)
+                } else if isEditorReady {
+                    receiveEdit(html)
                 }
 
             case "editorReady":
-                guard acceptsEditorReadiness, !isEditorReady, !isInitializingEditor,
+                guard acceptsEditorReadiness, !isEditorReady, case .idle = initialization,
                       let payload = message.body as? [String: Any],
                       payload["bridgeGeneration"] as? String == bridgeGeneration,
                       let pageGeneration = payload["pageGeneration"] as? String else { return }
@@ -285,6 +285,19 @@ public struct RichTextEditorView {
             default:
                 break
             }
+        }
+
+        private func receiveEdit(_ html: String) {
+            // A binding can change before SwiftUI delivers its next
+            // representable update. Adopt that native target first,
+            // instead of overwriting it with an already queued edit.
+            guard RichTextEditorView.hasIdenticalHTMLBytes(parent.htmlContent, pendingContent ?? lastContentFromJS) else {
+                replaceContentIfNeeded(parent.htmlContent, force: false)
+                return
+            }
+            pendingContent = nil
+            lastContentFromJS = html
+            parent.htmlContent = html
         }
 
         func replaceContentIfNeeded(_ content: String, force: Bool) {
@@ -334,7 +347,7 @@ public struct RichTextEditorView {
 
         private func initializeEditor(pageGeneration: String) {
             guard let webView else { return }
-            isInitializingEditor = true
+            initialization = .loading
             editorPageGeneration = pageGeneration
             let theme = parent.colorScheme == .dark ? "dark" : "light"
             currentTheme = theme
@@ -347,6 +360,8 @@ public struct RichTextEditorView {
             let script = """
                 (() => {
                     if (!window.isEditorPageGeneration('\(escapedPage)')) return { retired: true }
+                    // Retrying initialization on the same page can reuse an enabled editor.
+                    if (document.querySelector('#editor .ProseMirror')?.isContentEditable) window.setEditable(false)
                     window.setTheme('\(theme)')
                     window.loadContent('\(escaped)', '\(generation)')
                     return window.getContent()
@@ -355,12 +370,12 @@ public struct RichTextEditorView {
             webView.evaluateJavaScript(script) { [weak self, weak webView] result, error in
                 guard let self, let webView, self.webView === webView,
                       self.contentGeneration == generation else { return }
-                self.isInitializingEditor = false
                 self.pendingContent = nil
                 if (result as? [String: Bool])?["retired"] == true {
                     // A retired page's readiness can arrive after navigation.
                     // Ask the current page to announce itself again if its
                     // original announcement raced this stale initialization.
+                    self.initialization = .idle
                     self.editorPageGeneration = nil
                     self.requestEditorReady(in: webView)
                     return
@@ -377,24 +392,50 @@ public struct RichTextEditorView {
                     self.reportFailure(.initializationFailed, in: webView)
                     return
                 }
-                self.lastContentFromJS = html
-                self.parent.htmlContent = html
+                self.enableEditing(in: webView, pageGeneration: pageGeneration, content: content, normalizedHTML: html)
+            }
+        }
+
+        private func enableEditing(
+            in webView: WKWebView, pageGeneration: String, content: String, normalizedHTML: String
+        ) {
+            let generation = contentGeneration
+            let documentID = parent.documentID
+            let editorContext = parent.editorContext
+            let escapedPage = RichTextEditorView.escapeForJS(pageGeneration)
+            initialization = .enabling(latestEdit: nil)
+            // The bundled setter returns undefined. Verify the actual editor
+            // before publishing normalization or opening the command channel.
+            webView.evaluateJavaScript("""
+                (() => {
+                    if (!window.isEditorPageGeneration('\(escapedPage)') ||
+                        !window.isEditorContentGeneration('\(generation)')) return false
+                    window.setEditable(true)
+                    return document.querySelector('#editor .ProseMirror')?.isContentEditable === true
+                })()
+                """) { [weak self, weak webView] result, error in
+                guard let self, let webView, self.webView === webView,
+                      self.contentGeneration == generation,
+                      case let .enabling(latestEdit) = self.initialization else { return }
+                guard self.parent.documentID == documentID,
+                      self.parent.editorContext === editorContext,
+                      RichTextEditorView.hasIdenticalHTMLBytes(self.parent.htmlContent, content) else {
+                    self.initializeEditor(pageGeneration: pageGeneration)
+                    return
+                }
+                guard error == nil, result as? Bool == true else {
+                    self.reportFailure(.initializationFailed, in: webView)
+                    return
+                }
+                self.lastContentFromJS = normalizedHTML
+                self.parent.htmlContent = normalizedHTML
                 guard self.webView === webView, self.contentGeneration == generation else { return }
+                self.initialization = .idle
                 self.parent.editorContext?.bind(to: webView, contentGeneration: generation)
                 self.isEditorReady = true
-                // Native is now ready to accept edit messages. Enabling input
-                // before this point could discard typing during initialization.
-                webView.evaluateJavaScript("""
-                    if (window.isEditorPageGeneration?.('\(escapedPage)') &&
-                        window.isEditorContentGeneration?.('\(generation)')) {
-                        window.setEditable(true)
-                    }
-                    """) { [weak self, weak webView] _, error in
-                        guard error != nil, let self, let webView, self.webView === webView,
-                              self.contentGeneration == generation else { return }
-                        self.reportFailure(.initializationFailed, in: webView)
-                    }
                 self.parent.onEditorReady?()
+                guard let latestEdit, self.webView === webView, self.contentGeneration == generation else { return }
+                self.receiveEdit(latestEdit)
             }
         }
 
@@ -410,7 +451,7 @@ public struct RichTextEditorView {
             acceptsEditorReadiness = false
             activeNavigation = nil
             isEditorReady = false
-            isInitializingEditor = false
+            initialization = .idle
             editorPageGeneration = nil
             contentGeneration = UUID().uuidString
             pendingContent = nil

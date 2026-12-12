@@ -208,11 +208,15 @@ final class RichTextEditorReadinessTests: XCTestCase {
         let edited = expectation(description: "Unsaved edit reached the draft")
         let missingBundle = expectation(description: "Missing JavaScript bundle")
         let invalidHTML = expectation(description: "Invalid HTML returned by initialization")
+        let throwingSetter = expectation(description: "Enabling input threw")
+        let ignoredSetter = expectation(description: "Editor stayed read-only")
         let recovered = expectation(description: "Bundled editor recovered the draft")
         var readinessCount = 0
+        var writes: [String] = []
         var failures: [RichTextEditorFailure] = []
         let mounted = MountedEditorView(RichTextEditorView(
             htmlContent: Binding(get: { store.draftHTMLContent }, set: { html in
+                writes.append(html)
                 let wasEdited = store.hasEdits
                 store.syncFromEditor(html)
                 if !wasEdited && store.hasEdits { edited.fulfill() }
@@ -223,6 +227,8 @@ final class RichTextEditorReadinessTests: XCTestCase {
                 switch failures.count {
                 case 1: missingBundle.fulfill()
                 case 2: invalidHTML.fulfill()
+                case 3: throwingSetter.fulfill()
+                case 4: ignoredSetter.fulfill()
                 default: XCTFail("Unexpected additional failure")
                 }
             },
@@ -244,6 +250,7 @@ final class RichTextEditorReadinessTests: XCTestCase {
         context.replaceContent(with: "<p>Unsaved</p>")
         await fulfillment(of: [edited], timeout: 5)
         XCTAssertEqual(store.commit(), "<p>Unsaved</p>")
+        let writesBeforeFailures = writes
 
         webView.loadHTMLString("<div id='editor'></div>", baseURL: nil)
         await fulfillment(of: [missingBundle], timeout: 15)
@@ -274,15 +281,118 @@ final class RichTextEditorReadinessTests: XCTestCase {
         XCTAssertFalse(coordinator.isEditorReady)
         XCTAssertEqual(store.commit(), "<p>Unsaved</p>")
 
+        for (setter, failed) in [("throw new Error('Cannot edit')", throwingSetter), ("return", ignoredSetter)] {
+            webView.loadHTMLString("""
+                <div id="editor"><div class="ProseMirror" contenteditable="false"></div></div>
+                <script>
+                window.requestEditorReady = () => window.webkit.messageHandlers.editorReady.postMessage({
+                    bridgeGeneration: window.__tipTapBridgeGeneration, pageGeneration: 'read-only'
+                })
+                window.isEditorPageGeneration = () => true
+                window.setTheme = () => {}
+                window.loadContent = (_, generation) => { window.generation = generation }
+                window.isEditorContentGeneration = value => value === window.generation
+                window.getContent = () => '<p>Failed normalization</p>'
+                window.setEditable = () => {
+                    window.enableAttempted = true
+                    window.webkit.messageHandlers.contentChanged.postMessage({
+                        bridgeGeneration: window.__tipTapBridgeGeneration,
+                        contentGeneration: window.generation, html: '<p>Failed edit</p>'
+                    })
+                    \(setter)
+                }
+                </script>
+                """, baseURL: nil)
+            await fulfillment(of: [failed], timeout: 15)
+            let attempted = try await webView.evaluateJavaScript("window.enableAttempted") as? Bool
+            XCTAssertEqual(attempted, true)
+            XCTAssertEqual(failures.last, .initializationFailed)
+            XCTAssertFalse(coordinator.isEditorReady)
+            XCTAssertEqual(readinessCount, 1)
+            XCTAssertEqual(writes, writesBeforeFailures)
+            XCTAssertEqual(store.commit(), "<p>Unsaved</p>")
+        }
+
         coordinator.loadEditor(in: webView)
         await fulfillment(of: [recovered], timeout: 15)
         XCTAssertEqual(readinessCount, 2)
-        XCTAssertEqual(failures.count, 2)
+        XCTAssertEqual(failures.count, 4)
         XCTAssertTrue(coordinator.isEditorReady)
         XCTAssertTrue(store.hasEdits)
         XCTAssertEqual(store.commit(), "<p>Unsaved</p>")
         let rendered = try await webView.evaluateJavaScript("window.getContent()") as? String
         XCTAssertEqual(rendered, "<p>Unsaved</p>")
+        let editable = try await webView.evaluateJavaScript("document.querySelector('.tiptap').isContentEditable")
+        XCTAssertEqual(editable as? Bool, true)
+    }
+
+    @MainActor
+    func testHostedEditorKeepsEarlyEditOnlyForCurrentBinding() async throws {
+        let store = RichTextEditorSheetDraftStore(htmlContent: "<p>Original</p>")
+        let context = EditorContext()
+        let ready = expectation(description: "Only the latest baseline reaches readiness")
+        let edited = expectation(description: "The immediate edit follows the baseline")
+        var writes: [String] = []
+        let mounted = MountedEditorView(RichTextEditorView(
+            htmlContent: Binding(get: { store.draftHTMLContent }, set: { html in
+                writes.append(html)
+                store.syncFromEditor(html)
+                if store.hasEdits { edited.fulfill() }
+            }),
+            editorContext: context,
+            onEditorFailure: { XCTFail("Unexpected initialization failure \($0)") },
+            onEditorReady: {
+                XCTAssertEqual(store.draftHTMLContent, "<p>Replacement</p>")
+                store.beginTrackingEdits()
+                ready.fulfill()
+            }
+        ))
+        defer { mounted.close() }
+        let webView = try XCTUnwrap(context.webView)
+        let coordinator = try XCTUnwrap(webView.navigationDelegate as? RichTextEditorView.Coordinator)
+        let controller = webView.configuration.userContentController
+        // Have the real editor publish an edit synchronously as input is enabled,
+        // before WebKit delivers the evaluateJavaScript completion to native code.
+        let readinessRelay = EditorMessageRelay { controller, message in
+            webView.evaluateJavaScript("""
+                (() => {
+                    if (window.editProbeInstalled) return true
+                    window.editProbeInstalled = true
+                    const setEditable = window.setEditable
+                    window.setEditable = value => {
+                        setEditable(value)
+                        if (value) window.setContent(window.getContent() === '<p>Original</p>'
+                            ? '<p>Superseded edit</p>' : '<p>First edit</p>')
+                    }
+                    return true
+                })()
+                """) { _, error in
+                XCTAssertNil(error)
+                coordinator.userContentController(controller, didReceive: message)
+            }
+        }
+        let editRelay = EditorMessageRelay { controller, message in
+            XCTAssertFalse(coordinator.isEditorReady)
+            coordinator.userContentController(controller, didReceive: message)
+            XCTAssertTrue(writes.isEmpty)
+            if (message.body as? [String: Any])?["html"] as? String == "<p>Superseded edit</p>" {
+                store.syncFromEditor("Replacement")
+            }
+        }
+        controller.removeScriptMessageHandler(forName: "editorReady")
+        controller.add(readinessRelay, name: "editorReady")
+        controller.removeScriptMessageHandler(forName: "contentChanged")
+        controller.add(editRelay, name: "contentChanged")
+        defer {
+            controller.removeScriptMessageHandler(forName: "editorReady")
+            controller.removeScriptMessageHandler(forName: "contentChanged")
+        }
+        await fulfillment(of: [ready, edited], timeout: 15, enforceOrder: true)
+        XCTAssertEqual(writes, ["<p>Replacement</p>", "<p>First edit</p>"])
+        XCTAssertTrue(store.hasEdits)
+        XCTAssertEqual(store.commit(), "<p>First edit</p>")
+        let rendered = try await webView.evaluateJavaScript("window.getContent()") as? String
+        XCTAssertEqual(rendered, store.commit())
     }
 
     @MainActor
