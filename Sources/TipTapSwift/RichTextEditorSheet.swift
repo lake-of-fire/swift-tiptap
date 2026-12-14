@@ -88,8 +88,26 @@ public struct RichTextEditorSheet: View {
         self.onSave = onSave
     }
 
+    private var resolvedTitleForSave: String {
+        Self.resolvedCommittedTitle(draftTitle: draftTitle, fallbackTitle: originalTitle)
+    }
+
+    static func resolvedCommittedTitle(draftTitle: String, fallbackTitle: String) -> String {
+        let trimmedDraft = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedDraft.isEmpty {
+            return trimmedDraft
+        }
+        let trimmedFallback = fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmedFallback.isEmpty ? fallbackTitle : trimmedFallback
+    }
+
+    static func hasTitleEdits(draftTitle: String, originalTitle: String) -> Bool {
+        resolvedCommittedTitle(draftTitle: draftTitle, fallbackTitle: originalTitle)
+            != resolvedCommittedTitle(draftTitle: originalTitle, fallbackTitle: originalTitle)
+    }
+
     private var hasEdits: Bool {
-        draftStore.hasEdits || draftTitle != originalTitle
+        draftStore.hasEdits || Self.hasTitleEdits(draftTitle: draftTitle, originalTitle: originalTitle)
     }
 
     public var body: some View {
@@ -242,12 +260,14 @@ public struct RichTextEditorSheet: View {
     }
 
     private func performSave() {
+        let committedTitle = resolvedTitleForSave
         let committedHTML = draftStore.commit(normalizingWith: normalizeOnSave)
         htmlContent = committedHTML
+        draftTitle = committedTitle
         if let navigationTitleBinding {
-            navigationTitleBinding.wrappedValue = draftTitle
+            navigationTitleBinding.wrappedValue = committedTitle
         }
-        onSave?(draftTitle, committedHTML)
+        onSave?(committedTitle, committedHTML)
         dismiss()
     }
 
@@ -272,7 +292,15 @@ public struct RichTextEditorSheet: View {
                     .navigationTitle(
                         Binding(
                             get: { draftTitle },
-                            set: { draftTitle = $0 }
+                            set: { newTitle in
+                                let fallback = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? originalTitle
+                                    : draftTitle
+                                draftTitle = Self.resolvedCommittedTitle(
+                                    draftTitle: newTitle,
+                                    fallbackTitle: fallback
+                                )
+                            }
                         )
                     )
             } else {
