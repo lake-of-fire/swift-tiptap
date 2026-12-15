@@ -83,6 +83,56 @@ import Testing
 }
 
 @MainActor
+@Test func resolvedCommittedTitleTrimsAndRejectsBlankTitles() {
+    #expect(
+        RichTextEditorSheet.resolvedCommittedTitle(
+            draftTitle: "  Renamed Title  ",
+            fallbackTitle: "Original Title"
+        ) == "Renamed Title"
+    )
+    #expect(
+        RichTextEditorSheet.resolvedCommittedTitle(
+            draftTitle: "",
+            fallbackTitle: "Original Title"
+        ) == "Original Title"
+    )
+    #expect(
+        RichTextEditorSheet.resolvedCommittedTitle(
+            draftTitle: "   \n\t  ",
+            fallbackTitle: "  Original Title  "
+        ) == "Original Title"
+    )
+}
+
+@MainActor
+@Test func whitespacePaddedOriginalTitleDoesNotMarkHasTitleEdits() {
+    #expect(
+        RichTextEditorSheet.hasTitleEdits(
+            draftTitle: "  Original Title  ",
+            originalTitle: "  Original Title  "
+        ) == false
+    )
+    #expect(
+        RichTextEditorSheet.hasTitleEdits(
+            draftTitle: "Original Title",
+            originalTitle: "  Original Title  "
+        ) == false
+    )
+    #expect(
+        RichTextEditorSheet.hasTitleEdits(
+            draftTitle: "   \n\t  ",
+            originalTitle: "  Original Title  "
+        ) == false
+    )
+    #expect(
+        RichTextEditorSheet.hasTitleEdits(
+            draftTitle: "  Renamed Title  ",
+            originalTitle: "  Original Title  "
+        ) == true
+    )
+}
+
+@MainActor
 @Test func commitCanNormalizeEditorBoilerplateHTMLForPlainTextFields() {
     let store = RichTextEditorSheetDraftStore(htmlContent: "plain definition")
 
