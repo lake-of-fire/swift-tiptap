@@ -86,3 +86,12 @@ import Testing
     #expect("".autoDetectedLink == "")
     #expect("  ".autoDetectedLink == "")
 }
+
+@Test @MainActor func htmlPreviewDisablesJavaScriptAndSetsScriptNoneCSP() {
+    let config = HTMLPreviewView.makeWebViewConfiguration()
+    #expect(config.defaultWebpagePreferences.allowsContentJavaScript == false)
+
+    let wrapped = HTMLPreviewView.wrapHTML("<p>Hello</p><script>alert(1)</script>", theme: "light")
+    #expect(wrapped.contains("Content-Security-Policy"))
+    #expect(wrapped.contains("script-src 'none'"))
+}
