@@ -70,12 +70,19 @@ public struct HTMLPreviewView {
         webView.loadHTMLString(html, baseURL: nil)
     }
 
-    private static func wrapHTML(_ content: String, theme: String) -> String {
+    internal static func makeWebViewConfiguration() -> WKWebViewConfiguration {
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        return config
+    }
+
+    internal static func wrapHTML(_ content: String, theme: String) -> String {
         """
         <!DOCTYPE html>
         <html data-theme="\(theme)">
         <head>
         <meta charset="UTF-8">
+        <meta http-equiv="Content-Security-Policy" content="script-src 'none';">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
         <style>
         :root {
@@ -151,7 +158,7 @@ public struct HTMLPreviewView {
 #if canImport(UIKit)
 extension HTMLPreviewView: UIViewRepresentable {
     public func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
+        let config = Self.makeWebViewConfiguration()
         let webView = WKWebView(frame: .zero, configuration: config)
         configureWebView(webView, coordinator: context.coordinator)
         context.coordinator.lastHTML = ""
@@ -168,7 +175,7 @@ extension HTMLPreviewView: UIViewRepresentable {
 #elseif canImport(AppKit)
 extension HTMLPreviewView: NSViewRepresentable {
     public func makeNSView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
+        let config = Self.makeWebViewConfiguration()
         let webView = WKWebView(frame: .zero, configuration: config)
         configureWebView(webView, coordinator: context.coordinator)
         context.coordinator.lastHTML = ""
