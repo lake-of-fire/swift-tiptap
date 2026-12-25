@@ -314,7 +314,15 @@ public struct RichTextEditorSheet: View {
                     .navigationTitle(
                         Binding(
                             get: { draftTitle },
-                            set: { draftTitle = $0 }
+                            set: { newTitle in
+                                let fallback = draftTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                    ? originalTitle
+                                    : draftTitle
+                                draftTitle = Self.resolvedCommittedTitle(
+                                    draftTitle: newTitle,
+                                    fallbackTitle: fallback
+                                )
+                            }
                         )
                     )
             } else {

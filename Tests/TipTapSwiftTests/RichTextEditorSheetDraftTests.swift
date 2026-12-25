@@ -132,6 +132,12 @@ import Testing
     )
 }
 
+@Test func escapeForJSEscapesLineAndParagraphSeparatorsAndQuotesLiterally() {
+    let raw = "a\\b'c\nd\re\u{2028}f\u{2029}g"
+    let escaped = RichTextEditorView.escapeForJS(raw)
+    #expect(escaped == "a\\\\b\\'c\\nd\\re\\u2028f\\u2029g")
+}
+
 @MainActor
 @Test func commitCanNormalizeEditorBoilerplateHTMLForPlainTextFields() {
     let store = RichTextEditorSheetDraftStore(htmlContent: "plain definition")
