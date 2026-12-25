@@ -132,6 +132,7 @@ import Testing
     )
 }
 
+@MainActor
 @Test func escapeForJSEscapesLineAndParagraphSeparatorsAndQuotesLiterally() {
     let raw = "a\\b'c\nd\re\u{2028}f\u{2029}g"
     let escaped = RichTextEditorView.escapeForJS(raw)
