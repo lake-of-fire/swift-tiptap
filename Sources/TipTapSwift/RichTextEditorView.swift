@@ -442,8 +442,12 @@ public struct RichTextEditorView {
         }
 
         func installBridge(in controller: WKUserContentController) {
+            var source = "window.__tipTapBridgeGeneration = '\(bridgeGeneration)';"
+            if let placeholder = parent.placeholder {
+                source += "\nwindow.__tipTapPlaceholder = '\(RichTextEditorView.escapeForJS(placeholder))';"
+            }
             controller.addUserScript(WKUserScript(
-                source: "window.__tipTapBridgeGeneration = '\(bridgeGeneration)';",
+                source: source,
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: true
             ))
