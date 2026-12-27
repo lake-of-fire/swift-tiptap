@@ -133,6 +133,13 @@ import Testing
 }
 
 @MainActor
+@Test func escapeForJSEscapesLineAndParagraphSeparatorsAndQuotesLiterally() {
+    let raw = "a\\b'c\nd\re\u{2028}f\u{2029}g"
+    let escaped = RichTextEditorView.escapeForJS(raw)
+    #expect(escaped == "a\\\\b\\'c\\nd\\re\\u2028f\\u2029g")
+}
+
+@MainActor
 @Test func commitCanNormalizeEditorBoilerplateHTMLForPlainTextFields() {
     let store = RichTextEditorSheetDraftStore(htmlContent: "plain definition")
 
@@ -223,6 +230,20 @@ import WebKit
 import XCTest
 
 final class RichTextEditorReadinessTests: XCTestCase {
+
+    @MainActor
+    func testRenamePreservesLastTitleAndIgnoresLateEditsDuringSave() {
+        func rename(_ newTitle: String, current: String = "Renamed", saving: Bool = false) -> String? {
+            RichTextEditorSheet.acceptedRename(
+                newTitle, currentTitle: current, originalTitle: "Original", isSaving: saving
+            )
+        }
+        XCTAssertEqual(rename("  Changed  "), "Changed")
+        XCTAssertEqual(rename("  "), "Renamed")
+        XCTAssertEqual(rename("", current: "  "), "Original")
+        XCTAssertNil(rename("Too late", saving: true))
+        XCTAssertNil(rename("", saving: true))
+    }
 
     @MainActor
     func testMissingResourceReportsOnlyForTheCurrentLoad() async {
@@ -1026,6 +1047,28 @@ final class RichTextEditorReadinessTests: XCTestCase {
         XCTAssertTrue(context.webView === webView)
         context.replaceContent(with: "<p>Editing after recovery</p>")
         await fulfillment(of: [resumedEdit], timeout: 5)
+    }
+
+    @MainActor
+    func testEmptyEditorRendersLiteralPlaceholderFromSwift() async throws {
+        let placeholder = "Reader's \\notes\n日本語\u{2028}'; window.unexpectedCode = true; //"
+        let ready = expectation(description: "Empty editor initialized")
+        let context = EditorContext()
+        let mounted = MountedEditorView(RichTextEditorView(
+            htmlContent: .constant(""),
+            placeholder: placeholder,
+            editorContext: context,
+            onEditorReady: { ready.fulfill() }
+        ))
+        defer { mounted.close() }
+        await fulfillment(of: [ready], timeout: 15)
+        let webView = try XCTUnwrap(context.webView)
+        let rendered = try await webView.evaluateJavaScript(
+            "document.querySelector('.tiptap [data-placeholder]')?.getAttribute('data-placeholder')"
+        ) as? String
+        XCTAssertEqual(rendered, placeholder)
+        let unexpected = try await webView.evaluateJavaScript("window.unexpectedCode === true") as? Bool
+        XCTAssertEqual(unexpected, false)
     }
 
     @MainActor

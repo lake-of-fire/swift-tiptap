@@ -105,6 +105,16 @@ public struct RichTextEditorSheet: View {
         return trimmedFallback.isEmpty ? fallbackTitle : trimmedFallback
     }
 
+    static func acceptedRename(
+        _ newTitle: String, currentTitle: String, originalTitle: String, isSaving: Bool
+    ) -> String? {
+        guard !isSaving else { return nil }
+        let fallback = currentTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? originalTitle
+            : currentTitle
+        return resolvedCommittedTitle(draftTitle: newTitle, fallbackTitle: fallback)
+    }
+
     static func hasTitleEdits(draftTitle: String, originalTitle: String) -> Bool {
         resolvedCommittedTitle(draftTitle: draftTitle, fallbackTitle: originalTitle)
             != resolvedCommittedTitle(draftTitle: originalTitle, fallbackTitle: originalTitle)
@@ -334,7 +344,13 @@ public struct RichTextEditorSheet: View {
                     .navigationTitle(
                         Binding(
                             get: { draftTitle },
-                            set: { if !draftStore.isSaving { draftTitle = $0 } }
+                            set: { newTitle in
+                                guard let title = Self.acceptedRename(
+                                    newTitle, currentTitle: draftTitle, originalTitle: originalTitle,
+                                    isSaving: draftStore.isSaving
+                                ) else { return }
+                                draftTitle = title
+                            }
                         )
                     )
             } else {
