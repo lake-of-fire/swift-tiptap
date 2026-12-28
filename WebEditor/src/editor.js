@@ -1,3 +1,36 @@
+if (!Array.prototype.findLast) {
+  Object.defineProperty(Array.prototype, 'findLast', {
+    configurable: true,
+    writable: true,
+    value: function(predicate, thisArg) {
+      if (this == null) throw new TypeError('Array.prototype.findLast called on null or undefined');
+      if (typeof predicate !== 'function') throw new TypeError('predicate must be a function');
+      var list = Object(this);
+      var length = list.length >>> 0;
+      for (var i = length - 1; i >= 0; i--) {
+        var value = list[i];
+        if (predicate.call(thisArg, value, i, list)) return value;
+      }
+      return undefined;
+    }
+  });
+}
+if (!Array.prototype.at) {
+  Object.defineProperty(Array.prototype, 'at', {
+    configurable: true,
+    writable: true,
+    value: function(index) {
+      if (this == null) throw new TypeError('Array.prototype.at called on null or undefined');
+      var list = Object(this);
+      var length = list.length >>> 0;
+      var n = Math.trunc(Number(index)) || 0;
+      if (n < 0) n += length;
+      if (n < 0 || n >= length) return undefined;
+      return list[n];
+    }
+  });
+}
+
 import { Editor, Node, createDocument } from '@tiptap/core'
 import StarterKit from '@tiptap/starter-kit';
 import Link from '@tiptap/extension-link';

@@ -15,6 +15,7 @@ const result = await build({
   format: 'iife',
   globalName: 'TipTapEditor',
   platform: 'browser',
+  target: ['safari15', 'ios15'],
   outfile: outputPath,
   write: false,
 });
