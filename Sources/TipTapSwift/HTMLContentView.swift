@@ -63,13 +63,72 @@ public struct HTMLContentView {
         coordinator.loadContentIfNeeded(htmlContent, theme: theme, in: webView)
     }
 
+    internal static func makeWebViewConfiguration(coordinator: Coordinator) -> WKWebViewConfiguration {
+        let config = WKWebViewConfiguration()
+        config.defaultWebpagePreferences.allowsContentJavaScript = false
+        let contentController = WKUserContentController()
+        contentController.add(coordinator, contentWorld: .defaultClient, name: "heightChanged")
+        config.userContentController = contentController
+        return config
+    }
+
+    internal static func makeHeightReportingUserScript(generation: String) -> WKUserScript {
+        let source = """
+            (function() {
+                var generation = '\(generation)';
+                function reportHeight() {
+                    if (!document.body) return;
+                    var height = document.body.scrollHeight;
+                    window.webkit.messageHandlers.heightChanged.postMessage({
+                        generation: generation, height: height
+                    });
+                }
+                window.__tipTapReportHeight = reportHeight;
+                if (document.body) {
+                    new ResizeObserver(reportHeight).observe(document.body);
+                    reportHeight();
+                } else {
+                    document.addEventListener('DOMContentLoaded', function() {
+                        if (!document.body) return;
+                        new ResizeObserver(reportHeight).observe(document.body);
+                        reportHeight();
+                    }, { once: true });
+                }
+            })();
+            """
+        return WKUserScript(
+            source: source,
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: true,
+            in: .defaultClient
+        )
+    }
+
+    internal static func navigationPolicy(
+        navigationType: WKNavigationType,
+        url: URL?
+    ) -> (policy: WKNavigationActionPolicy, externalURL: URL?) {
+        if navigationType == .linkActivated {
+            let allowedSchemes: Set<String> = ["http", "https", "mailto", "tel"]
+            if let url, let scheme = url.scheme?.lowercased(), allowedSchemes.contains(scheme) {
+                return (.cancel, url)
+            }
+            return (.cancel, nil)
+        }
+        if navigationType == .other, url == nil || url?.absoluteString == "about:blank" {
+            return (.allow, nil)
+        }
+        return (.cancel, nil)
+    }
+
     // swiftlint:disable function_body_length
-    private static func wrapHTML(_ content: String, theme: String, generation: String) -> String {
+    internal static func wrapHTML(_ content: String, theme: String) -> String {
         """
         <!DOCTYPE html>
         <html data-theme="\(theme)">
         <head>
         <meta charset="UTF-8">
+        <meta http-equiv="Content-Security-Policy" content="script-src 'none';">
         <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
         <style>
         :root {
@@ -131,16 +190,6 @@ public struct HTMLContentView {
         </head>
         <body>
         \(content)
-        <script>
-        function reportHeight() {
-            var height = document.body.scrollHeight;
-            window.webkit.messageHandlers.heightChanged.postMessage({
-                generation: '\(generation)', height: height
-            });
-        }
-        new ResizeObserver(reportHeight).observe(document.body);
-        reportHeight();
-        </script>
         </body>
         </html>
         """
@@ -171,7 +220,7 @@ public struct HTMLContentView {
                     // A replacement binding needs the live height even when the
                     // document is unchanged. WebKit delivers asynchronously, so
                     // SwiftUI's update does not synchronously mutate its binding.
-                    webView.evaluateJavaScript("window.reportHeight?.()") { _, _ in }
+                    webView.evaluateJavaScript("window.__tipTapReportHeight?.()", in: nil, in: .defaultClient) { _ in }
                 }
                 return
             }
@@ -181,7 +230,10 @@ public struct HTMLContentView {
             lastReportedHeight = nil
             renderedContent = content
             renderedTheme = theme
-            let html = HTMLContentView.wrapHTML(content, theme: theme, generation: generation)
+            let contentController = webView.configuration.userContentController
+            contentController.removeAllUserScripts()
+            contentController.addUserScript(HTMLContentView.makeHeightReportingUserScript(generation: generation))
+            let html = HTMLContentView.wrapHTML(content, theme: theme)
             webView.loadHTMLString(html, baseURL: nil)
         }
 
@@ -211,17 +263,18 @@ public struct HTMLContentView {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
-            if navigationAction.navigationType == .linkActivated,
-               let url = navigationAction.request.url {
+            let decision = HTMLContentView.navigationPolicy(
+                navigationType: navigationAction.navigationType,
+                url: navigationAction.request.url
+            )
+            if let externalURL = decision.externalURL {
                 #if canImport(UIKit)
-                UIApplication.shared.open(url)
+                UIApplication.shared.open(externalURL)
                 #elseif canImport(AppKit)
-                NSWorkspace.shared.open(url)
+                NSWorkspace.shared.open(externalURL)
                 #endif
-                decisionHandler(.cancel)
-            } else {
-                decisionHandler(.allow)
             }
+            decisionHandler(decision.policy)
         }
     }
 }
@@ -229,11 +282,8 @@ public struct HTMLContentView {
 #if canImport(UIKit)
 extension HTMLContentView: UIViewRepresentable {
     public func makeUIView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
+        let config = Self.makeWebViewConfiguration(coordinator: context.coordinator)
         config.dataDetectorTypes = [.phoneNumber, .link, .address]
-        let contentController = WKUserContentController()
-        contentController.add(context.coordinator, name: "heightChanged")
-        config.userContentController = contentController
 
         let webView = WKWebView(frame: .zero, configuration: config)
         configureWebView(webView, coordinator: context.coordinator)
@@ -247,7 +297,9 @@ extension HTMLContentView: UIViewRepresentable {
     }
 
     public static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "heightChanged")
+        let contentController = webView.configuration.userContentController
+        contentController.removeScriptMessageHandler(forName: "heightChanged", contentWorld: .defaultClient)
+        contentController.removeAllUserScripts()
         coordinator.retireRender()
         coordinator.webView = nil
     }
@@ -255,10 +307,7 @@ extension HTMLContentView: UIViewRepresentable {
 #elseif canImport(AppKit)
 extension HTMLContentView: NSViewRepresentable {
     public func makeNSView(context: Context) -> WKWebView {
-        let config = WKWebViewConfiguration()
-        let contentController = WKUserContentController()
-        contentController.add(context.coordinator, name: "heightChanged")
-        config.userContentController = contentController
+        let config = Self.makeWebViewConfiguration(coordinator: context.coordinator)
 
         let webView = WKWebView(frame: .zero, configuration: config)
         configureWebView(webView, coordinator: context.coordinator)
@@ -272,7 +321,9 @@ extension HTMLContentView: NSViewRepresentable {
     }
 
     public static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
-        webView.configuration.userContentController.removeScriptMessageHandler(forName: "heightChanged")
+        let contentController = webView.configuration.userContentController
+        contentController.removeScriptMessageHandler(forName: "heightChanged", contentWorld: .defaultClient)
+        contentController.removeAllUserScripts()
         coordinator.retireRender()
         coordinator.webView = nil
     }
