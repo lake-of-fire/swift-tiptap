@@ -126,6 +126,7 @@ public struct RichTextEditorView {
             withExtension: "html",
             subdirectory: "RichTextEditor"
         ) {
+            coordinator.editorResourceURL = resourceURL
             let directory = resourceURL.deletingLastPathComponent()
             webView.loadFileURL(resourceURL, allowingReadAccessTo: directory)
         }
@@ -215,6 +216,7 @@ public struct RichTextEditorView {
     public final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, @unchecked Sendable {
         var parent: RichTextEditorView
         var webView: WKWebView?
+        fileprivate(set) var editorResourceURL: URL?
         #if canImport(UIKit)
         var accessoryView: FormattingAccessoryView?
         #endif
@@ -363,12 +365,29 @@ public struct RichTextEditorView {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
-            if navigationAction.navigationType == .other || navigationAction.request.url?.isFileURL == true {
-                decisionHandler(.allow)
-            } else {
-                decisionHandler(.cancel)
-            }
+            decisionHandler(
+                RichTextEditorView.navigationPolicy(
+                    navigationType: navigationAction.navigationType,
+                    url: navigationAction.request.url,
+                    allowedFileURL: editorResourceURL
+                )
+            )
         }
+    }
+
+    internal static func navigationPolicy(
+        navigationType: WKNavigationType,
+        url: URL?,
+        allowedFileURL: URL?
+    ) -> WKNavigationActionPolicy {
+        guard navigationType == .other else { return .cancel }
+        guard let url else { return .allow }
+        if url.absoluteString == "about:blank" { return .allow }
+        if let allowedFileURL, url.isFileURL,
+           url.standardizedFileURL == allowedFileURL.standardizedFileURL {
+            return .allow
+        }
+        return .cancel
     }
 }
 

@@ -58,7 +58,19 @@ public struct HTMLPreviewView {
         webView.setValue(false, forKey: "drawsBackground")
         #endif
 
+        webView.navigationDelegate = coordinator
         coordinator.webView = webView
+    }
+
+    internal static func navigationPolicy(
+        navigationType: WKNavigationType,
+        url: URL?
+    ) -> WKNavigationActionPolicy {
+        guard navigationType == .other else { return .cancel }
+        if let url, url.absoluteString != "about:blank" {
+            return .cancel
+        }
+        return .allow
     }
 
     private func loadContent(in webView: WKWebView, coordinator: Coordinator) {
@@ -148,10 +160,24 @@ public struct HTMLPreviewView {
 
     // MARK: - Coordinator
 
-    public final class Coordinator: NSObject, @unchecked Sendable {
+    public final class Coordinator: NSObject, WKNavigationDelegate, @unchecked Sendable {
         var webView: WKWebView?
         var lastHTML = ""
         var lastTheme = ""
+
+        @MainActor
+        public func webView(
+            _ webView: WKWebView,
+            decidePolicyFor navigationAction: WKNavigationAction,
+            decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
+        ) {
+            decisionHandler(
+                HTMLPreviewView.navigationPolicy(
+                    navigationType: navigationAction.navigationType,
+                    url: navigationAction.request.url
+                )
+            )
+        }
     }
 }
 
@@ -171,6 +197,11 @@ extension HTMLPreviewView: UIViewRepresentable {
     public func updateUIView(_ webView: WKWebView, context: Context) {
         loadContent(in: webView, coordinator: context.coordinator)
     }
+
+    public static func dismantleUIView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.navigationDelegate = nil
+        coordinator.webView = nil
+    }
 }
 #elseif canImport(AppKit)
 extension HTMLPreviewView: NSViewRepresentable {
@@ -187,6 +218,11 @@ extension HTMLPreviewView: NSViewRepresentable {
 
     public func updateNSView(_ webView: WKWebView, context: Context) {
         loadContent(in: webView, coordinator: context.coordinator)
+    }
+
+    public static func dismantleNSView(_ webView: WKWebView, coordinator: Coordinator) {
+        webView.navigationDelegate = nil
+        coordinator.webView = nil
     }
 }
 #endif
