@@ -1135,6 +1135,37 @@ final class RichTextEditorReadinessTests: XCTestCase {
     }
 
     @MainActor
+    func testHostedHTMLContentReloadsCanonicallyEquivalentURLBytes() async throws {
+        let firstHeight = expectation(description: "Original document measured")
+        let replacementHeight = expectation(description: "Replacement document measured")
+        let original = "<p><a href=\"https://example.com/caf\u{00e9}\">Link</a></p>"
+        let replacement = "<p><a href=\"https://example.com/cafe\u{0301}\">Link</a></p>"
+        var height: CGFloat = 0
+        var awaitingReplacement = false
+        var didMeasureReplacement = false
+        let binding = Binding(get: { height }, set: { value in
+            if height == 0 && value > 0 { firstHeight.fulfill() }
+            height = value
+            if awaitingReplacement && !didMeasureReplacement {
+                didMeasureReplacement = true
+                replacementHeight.fulfill()
+            }
+        })
+        let mounted = MountedEditorView(HTMLContentView(htmlContent: original, contentHeight: binding)
+            .environment(\.colorScheme, .light))
+        defer { mounted.close() }
+        await fulfillment(of: [firstHeight], timeout: 15)
+        let webView = try XCTUnwrap(mounted.webView)
+        let coordinator = try XCTUnwrap(webView.navigationDelegate as? HTMLContentView.Coordinator)
+        awaitingReplacement = true
+        coordinator.loadContentIfNeeded(replacement, theme: "light", in: webView)
+        await fulfillment(of: [replacementHeight], timeout: 15)
+        let href = try await webView.evaluateJavaScript("document.querySelector('a').href") as? String
+        XCTAssertEqual(href, "https://example.com/cafe%CC%81")
+        XCTAssertTrue(mounted.webView === webView)
+    }
+
+    @MainActor
     func testHostedHTMLContentWritesReplacementHeightBinding() async throws {
         let firstHeight = expectation(description: "Original HTML measured")
         let replacementHeight = expectation(description: "Replacement HTML measured")
@@ -1406,8 +1437,8 @@ final class RichTextEditorReadinessTests: XCTestCase {
                   let generation = payload["generation"] as? String else { return false }
             return generation != excludingGeneration
         }
-        webView.configuration.userContentController.add(receiver, name: "heightChanged")
-        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "heightChanged") }
+        webView.configuration.userContentController.add(receiver, contentWorld: .defaultClient, name: "heightChanged")
+        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "heightChanged", contentWorld: .defaultClient) }
         coordinator.loadContentIfNeeded("<p style='height: \(height)px'>Measured</p>", theme: theme, in: webView)
         afterLoad?()
         await fulfillment(of: [captured], timeout: 15)
@@ -1418,16 +1449,21 @@ final class RichTextEditorReadinessTests: XCTestCase {
     private func captureChildFrameHeight(_ payload: Any, in webView: WKWebView) async throws -> WKScriptMessage {
         let captured = expectation(description: "Child-frame height envelope captured")
         let receiver = BridgeMessageCapture(captured) { !$0.frameInfo.isMainFrame }
-        webView.configuration.userContentController.add(receiver, name: "heightChanged")
-        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "heightChanged") }
+        let contentController = webView.configuration.userContentController
+        contentController.add(receiver, contentWorld: .defaultClient, name: "heightChanged")
+        defer { contentController.removeScriptMessageHandler(forName: "heightChanged", contentWorld: .defaultClient) }
         let encodedPayload = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
-        let source = "<script>window.webkit.messageHandlers.heightChanged.postMessage(\(encodedPayload));</script>"
-        let encodedSource = String(decoding: try JSONSerialization.data(withJSONObject: source,
-            options: .fragmentsAllowed), as: UTF8.self)
+        let script = WKUserScript(
+            source: "if (window !== window.top) { window.webkit.messageHandlers.heightChanged.postMessage(\(encodedPayload)); }",
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: false,
+            in: .defaultClient
+        )
+        contentController.addUserScript(script)
         _ = try await webView.evaluateJavaScript("""
             (() => {
                 const frame = document.createElement('iframe');
-                frame.srcdoc = \(encodedSource);
+                frame.srcdoc = '<p>Child</p>';
                 document.body.appendChild(frame);
                 return true;
             })()
