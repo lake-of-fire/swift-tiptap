@@ -22,15 +22,25 @@ extension String {
 
         // Already has a scheme
         let lowercase = trimmed.lowercased()
-        if trimmed.contains("://") || lowercase.hasPrefix("mailto:") || lowercase.hasPrefix("tel:") {
+        let hasScheme = trimmed.range(of: "^[A-Za-z][A-Za-z0-9+.-]*://", options: .regularExpression) != nil
+        if hasScheme || lowercase.hasPrefix("mailto:") || lowercase.hasPrefix("tel:") {
             return trimmed
         }
 
-        // Email: contains @ with a dot after it
-        if trimmed.contains("@"),
-           let atIndex = trimmed.firstIndex(of: "@"),
-           trimmed[atIndex...].contains(".") {
-            return "mailto:\(trimmed)"
+        // Email: non-empty local part, single @, no URL delimiters or whitespace, dot inside domain
+        if let atIndex = trimmed.firstIndex(of: "@") {
+            let localPart = trimmed[..<atIndex]
+            let domainPart = trimmed[trimmed.index(after: atIndex)...]
+            let hasURLDelimitersOrWhitespace = trimmed.contains { $0.isWhitespace || $0 == "/" || $0 == "?" || $0 == "#" }
+            if !hasURLDelimitersOrWhitespace,
+               !localPart.isEmpty,
+               !domainPart.isEmpty,
+               !domainPart.contains("@"),
+               domainPart.contains("."),
+               !domainPart.hasPrefix("."),
+               !domainPart.hasSuffix(".") {
+                return "mailto:\(trimmed)"
+            }
         }
 
         // Phone: starts with + or digit, contains mostly digits/phone chars
@@ -66,7 +76,7 @@ extension String {
     /// leading/trailing whitespace is trimmed.
     public func strippingHTMLTags() -> String {
         guard containsHTML else { return self }
-        let stripped = replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+        let stripped = replacingOccurrences(of: "(?s)<!--.*?-->|</?[a-zA-Z][^>]*>", with: "", options: .regularExpression)
         let collapsed = stripped.replacingOccurrences(
             of: "\\s+",
             with: " ",

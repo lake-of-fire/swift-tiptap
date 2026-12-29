@@ -255,6 +255,7 @@ public struct RichTextEditorView {
         private var initialization = Initialization.idle
         private var acceptsEditorReadiness = false
         private var activeNavigation: WKNavigation?
+        private(set) var editorResourceURL: URL?
         let bridgeGeneration = UUID().uuidString
         private var editorPageGeneration: String?
         private(set) var contentGeneration = UUID().uuidString
@@ -268,6 +269,7 @@ public struct RichTextEditorView {
             forResource: "tiptap-editor", withExtension: "html", subdirectory: "RichTextEditor"
         )) {
             guard self.webView === webView else { return }
+            editorResourceURL = resourceURL
             guard let resourceURL, let navigation = webView.loadFileURL(
                 resourceURL, allowingReadAccessTo: resourceURL.deletingLastPathComponent()
             ) else {
@@ -563,12 +565,29 @@ public struct RichTextEditorView {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
-            if navigationAction.navigationType == .other || navigationAction.request.url?.isFileURL == true {
-                decisionHandler(.allow)
-            } else {
-                decisionHandler(.cancel)
-            }
+            decisionHandler(
+                RichTextEditorView.navigationPolicy(
+                    navigationType: navigationAction.navigationType,
+                    url: navigationAction.request.url,
+                    allowedFileURL: editorResourceURL
+                )
+            )
         }
+    }
+
+    internal static func navigationPolicy(
+        navigationType: WKNavigationType,
+        url: URL?,
+        allowedFileURL: URL?
+    ) -> WKNavigationActionPolicy {
+        guard navigationType == .other else { return .cancel }
+        guard let url else { return .allow }
+        if url.absoluteString == "about:blank" { return .allow }
+        if let allowedFileURL, url.isFileURL,
+           url.standardizedFileURL == allowedFileURL.standardizedFileURL {
+            return .allow
+        }
+        return .cancel
     }
 }
 
