@@ -204,10 +204,20 @@ extension HTMLPreviewView: UIViewRepresentable {
     }
 }
 #elseif canImport(AppKit)
+private final class NonInteractivePreviewWebView: WKWebView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+
+    override var acceptsFirstResponder: Bool {
+        false
+    }
+}
+
 extension HTMLPreviewView: NSViewRepresentable {
     public func makeNSView(context: Context) -> WKWebView {
         let config = Self.makeWebViewConfiguration()
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let webView = NonInteractivePreviewWebView(frame: .zero, configuration: config)
         configureWebView(webView, coordinator: context.coordinator)
         context.coordinator.lastHTML = ""
         context.coordinator.lastTheme = ""
