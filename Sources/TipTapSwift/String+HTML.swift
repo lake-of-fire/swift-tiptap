@@ -48,7 +48,7 @@ extension String {
         let phoneChars = CharacterSet(charactersIn: "0123456789+()-. /")
         let isAllPhoneChars = trimmed.unicodeScalars.allSatisfy(phoneChars.contains)
         let startsLikePhone = trimmed.first?.isWholeNumber == true || trimmed.hasPrefix("+") || trimmed.hasPrefix("(")
-        if isAllPhoneChars && startsLikePhone && digitsOnly.count >= 6 {
+        if isAllPhoneChars && startsLikePhone && digitsOnly.count >= 6 && !trimmed.looksLikeIPv4HostOrPath {
             return "tel:\(trimmed)"
         }
 
@@ -75,13 +75,83 @@ extension String {
     /// Multiple whitespace characters are collapsed into single spaces and
     /// leading/trailing whitespace is trimmed.
     public func strippingHTMLTags() -> String {
-        guard containsHTML else { return self }
-        let stripped = replacingOccurrences(of: "(?s)<!--.*?-->|</?[a-zA-Z][^>]*>", with: "", options: .regularExpression)
-        let collapsed = stripped.replacingOccurrences(
+        guard containsHTML || contains("<!--") else { return self }
+        let stripped = replacingOccurrences(
+            of: #"(?s)<!--.*?-->|</?[a-zA-Z](?:"[^"]*"|'[^']*'|[^'">])*>"#,
+            with: "",
+            options: .regularExpression
+        )
+        let decoded = stripped.decodingCommonHTMLEntities()
+        let collapsed = decoded.replacingOccurrences(
             of: "\\s+",
             with: " ",
             options: .regularExpression
         )
         return collapsed.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private var looksLikeIPv4HostOrPath: Bool {
+        let hostPart = split(whereSeparator: { $0 == "/" || $0 == "?" || $0 == "#" }).first.map(String.init) ?? self
+        let octets = hostPart.split(separator: ".", omittingEmptySubsequences: false)
+        guard octets.count == 4 else { return false }
+        for octet in octets {
+            guard !octet.isEmpty,
+                  octet.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                  let value = Int(octet),
+                  (0...255).contains(value) else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static let htmlEntityRegex = try! NSRegularExpression(
+        pattern: #"&(?:#[xX]([0-9A-Fa-f]+)|#([0-9]+)|(nbsp|quot|apos|lt|gt|amp));"#,
+        options: []
+    )
+
+    private func decodingCommonHTMLEntities() -> String {
+        guard contains("&") else { return self }
+        let ns = self as NSString
+        let matches = Self.htmlEntityRegex.matches(
+            in: self,
+            options: [],
+            range: NSRange(location: 0, length: ns.length)
+        )
+        guard !matches.isEmpty else { return self }
+        var result = ""
+        result.reserveCapacity(self.utf8.count)
+        var cursor = 0
+        for match in matches {
+            if match.range.location > cursor {
+                result += ns.substring(with: NSRange(location: cursor, length: match.range.location - cursor))
+            }
+            if match.range(at: 1).location != NSNotFound,
+               let codePoint = UInt32(ns.substring(with: match.range(at: 1)), radix: 16),
+               let scalar = UnicodeScalar(codePoint) {
+                result.append(Character(scalar))
+            } else if match.range(at: 2).location != NSNotFound,
+                      let codePoint = UInt32(ns.substring(with: match.range(at: 2)), radix: 10),
+                      let scalar = UnicodeScalar(codePoint) {
+                result.append(Character(scalar))
+            } else if match.range(at: 3).location != NSNotFound {
+                switch ns.substring(with: match.range(at: 3)) {
+                case "nbsp": result.append(" ")
+                case "quot": result.append("\"")
+                case "apos": result.append("'")
+                case "lt": result.append("<")
+                case "gt": result.append(">")
+                case "amp": result.append("&")
+                default: result += ns.substring(with: match.range)
+                }
+            } else {
+                result += ns.substring(with: match.range)
+            }
+            cursor = match.range.location + match.range.length
+        }
+        if cursor < ns.length {
+            result += ns.substring(from: cursor)
+        }
+        return result
     }
 }

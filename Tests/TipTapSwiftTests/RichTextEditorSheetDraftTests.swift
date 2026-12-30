@@ -934,8 +934,8 @@ final class RichTextEditorReadinessTests: XCTestCase {
                   let generation = payload["generation"] as? String else { return false }
             return generation != excludingGeneration
         }
-        webView.configuration.userContentController.add(receiver, name: "heightChanged")
-        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "heightChanged") }
+        webView.configuration.userContentController.add(receiver, contentWorld: .defaultClient, name: "heightChanged")
+        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "heightChanged", contentWorld: .defaultClient) }
         coordinator.loadContentIfNeeded("<p style='height: \(height)px'>Measured</p>", theme: theme, in: webView)
         afterLoad?()
         await fulfillment(of: [captured], timeout: 15)
@@ -946,16 +946,21 @@ final class RichTextEditorReadinessTests: XCTestCase {
     private func captureChildFrameHeight(_ payload: Any, in webView: WKWebView) async throws -> WKScriptMessage {
         let captured = expectation(description: "Child-frame height envelope captured")
         let receiver = BridgeMessageCapture(captured) { !$0.frameInfo.isMainFrame }
-        webView.configuration.userContentController.add(receiver, name: "heightChanged")
-        defer { webView.configuration.userContentController.removeScriptMessageHandler(forName: "heightChanged") }
+        let contentController = webView.configuration.userContentController
+        contentController.add(receiver, contentWorld: .defaultClient, name: "heightChanged")
+        defer { contentController.removeScriptMessageHandler(forName: "heightChanged", contentWorld: .defaultClient) }
         let encodedPayload = String(decoding: try JSONSerialization.data(withJSONObject: payload), as: UTF8.self)
-        let source = "<script>window.webkit.messageHandlers.heightChanged.postMessage(\(encodedPayload));</script>"
-        let encodedSource = String(decoding: try JSONSerialization.data(withJSONObject: source,
-            options: .fragmentsAllowed), as: UTF8.self)
+        let script = WKUserScript(
+            source: "if (window !== window.top) { window.webkit.messageHandlers.heightChanged.postMessage(\(encodedPayload)); }",
+            injectionTime: .atDocumentEnd,
+            forMainFrameOnly: false,
+            in: .defaultClient
+        )
+        contentController.addUserScript(script)
         _ = try await webView.evaluateJavaScript("""
             (() => {
                 const frame = document.createElement('iframe');
-                frame.srcdoc = \(encodedSource);
+                frame.srcdoc = '<p>Child</p>';
                 document.body.appendChild(frame);
                 return true;
             })()
