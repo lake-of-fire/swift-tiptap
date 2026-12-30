@@ -483,6 +483,38 @@ final class RichTextEditorReadinessTests: XCTestCase {
     }
 
     @MainActor
+    func testHostedEditorReplacesCanonicallyEquivalentURLBytes() async throws {
+        let ready = expectation(description: "Editor initialized")
+        let replaced = expectation(description: "Exact URL replacement reaches binding")
+        let original = "<p><a href=\"https://example.com/caf\u{00e9}\">Link</a></p>"
+        let replacement = "<p><a href=\"https://example.com/cafe\u{0301}\">Link</a></p>"
+        var content = original
+        var didReplace = false
+        let context = EditorContext()
+        let binding = Binding(get: { content }, set: { html in
+            content = html
+            if !didReplace, html.utf8.contains(0xCC) {
+                didReplace = true
+                replaced.fulfill()
+            }
+        })
+        let mounted = MountedEditorView(RichTextEditorView(
+            htmlContent: binding, editorContext: context, onEditorReady: { ready.fulfill() }
+        ))
+        defer { mounted.close() }
+        await fulfillment(of: [ready], timeout: 15)
+        let webView = try XCTUnwrap(context.webView)
+        content = replacement
+        mounted.replace(RichTextEditorView(htmlContent: binding, editorContext: context))
+        await fulfillment(of: [replaced], timeout: 5)
+        let href = try await webView.evaluateJavaScript("document.querySelector('.tiptap a').href") as? String
+        XCTAssertEqual(href, "https://example.com/cafe%CC%81")
+        let renderedHTML = try await webView.evaluateJavaScript("window.getContent()") as? String
+        let rendered = try XCTUnwrap(renderedHTML)
+        XCTAssertEqual(Array(content.utf8), Array(rendered.utf8))
+    }
+
+    @MainActor
     func testQueuedEditCannotOverwriteByteDistinctNativeChangeBeforeViewUpdate() async throws {
         let ready = expectation(description: "Composed baseline loaded")
         let held = expectation(description: "Old edit intercepted")
