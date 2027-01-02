@@ -16,6 +16,18 @@ import UIKit
 import AppKit
 #endif
 
+public enum RichTextEditorFailure: LocalizedError, Equatable, Sendable {
+    case editorResourceUnavailable
+    case initializationFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .editorResourceUnavailable: return "The rich text editor could not be loaded."
+        case .initializationFailed: return "The rich text editor could not open this content."
+        }
+    }
+}
+
 /// A WYSIWYG rich text editor powered by TipTap, rendered inside a WKWebView.
 ///
 /// Use this view when you need full rich text editing.
@@ -30,8 +42,10 @@ import AppKit
 @MainActor
 public struct RichTextEditorView {
     @Binding var htmlContent: String
+    var documentID: AnyHashable?
     var placeholder: String?
     var editorContext: EditorContext?
+    var onEditorFailure: ((RichTextEditorFailure) -> Void)?
     internal static let ios15CompatibilityPolyfillScript = """
         if (!Array.prototype.findLast) {
           Object.defineProperty(Array.prototype, 'findLast', {
@@ -74,18 +88,30 @@ public struct RichTextEditorView {
     /// Creates a rich text editor.
     /// - Parameters:
     ///   - htmlContent: Bidirectional binding to the HTML content string.
+    ///     Assigning a new value loads a new baseline and clears undo/redo history.
+    ///     Its getter and setter must capture a stable document or ID, rather
+    ///     than redirecting through a selection that can change before a view update.
+    ///   - documentID: Stable identity of the document being edited. Change this
+    ///     when switching documents, including documents with identical HTML.
     ///   - placeholder: Placeholder text shown when the editor is empty.
     ///   - editorContext: Optional context for driving formatting from native controls.
-    ///   - onEditorReady: Called once the TipTap editor has fully initialized.
+    ///   - onEditorFailure: Called when the current page or its content cannot be loaded.
+    ///   - onEditorReady: Called after each page has initialized, including recovery
+    ///     after WebKit reloads or its content process terminates.
+    ///     Editing and context commands remain disabled until initialization completes.
     public init(
         htmlContent: Binding<String>,
+        documentID: AnyHashable? = nil,
         placeholder: String? = nil,
         editorContext: EditorContext? = nil,
+        onEditorFailure: ((RichTextEditorFailure) -> Void)? = nil,
         onEditorReady: (() -> Void)? = nil
     ) {
         self._htmlContent = htmlContent
+        self.documentID = documentID
         self.placeholder = placeholder
         self.editorContext = editorContext
+        self.onEditorFailure = onEditorFailure
         self.onEditorReady = onEditorReady
     }
 
@@ -121,23 +147,18 @@ public struct RichTextEditorView {
         editorContext?.bind(to: webView, contentGeneration: nil)
         #endif
 
-        if let resourceURL = Bundle.module.url(
-            forResource: "tiptap-editor",
-            withExtension: "html",
-            subdirectory: "RichTextEditor"
-        ) {
-            coordinator.editorResourceURL = resourceURL
-            let directory = resourceURL.deletingLastPathComponent()
-            webView.loadFileURL(resourceURL, allowingReadAccessTo: directory)
-        }
+        coordinator.loadEditor(in: webView)
     }
 
     @MainActor
     private func applyContentIfNeeded(in webView: WKWebView, coordinator: Coordinator) {
+        let documentChanged = coordinator.parent.documentID != documentID
         let contextChanged = coordinator.parent.editorContext !== editorContext
         if contextChanged {
             coordinator.parent.editorContext?.unbind(from: webView)
-            editorContext?.bind(to: webView, contentGeneration: coordinator.contentGeneration)
+            editorContext?.bind(
+                to: webView, contentGeneration: coordinator.isEditorReady ? coordinator.contentGeneration : nil
+            )
             #if canImport(UIKit)
             coordinator.accessoryView = editorContext.map { FormattingAccessoryView(context: $0) }
             Self.installInputAccessoryView(coordinator, on: webView)
@@ -151,13 +172,17 @@ public struct RichTextEditorView {
         }
 
         if coordinator.isEditorReady {
-            coordinator.replaceContentIfNeeded(htmlContent, force: contextChanged)
-        } else if coordinator.hasReceivedEditorReady {
-            coordinator.retryInitializeEditorIfNeeded()
+            coordinator.replaceContentIfNeeded(htmlContent, force: documentChanged || contextChanged)
         }
     }
 
     // MARK: - Helpers
+
+    /// Source ownership compares encoded bytes, not Swift's canonical Unicode equality.
+    /// Canonically equivalent text can have different UTF-16 offsets and digests.
+    static func hasIdenticalHTMLBytes(_ lhs: String, _ rhs: String) -> Bool {
+        lhs.utf8.elementsEqual(rhs.utf8)
+    }
 
     static func escapeForJS(_ string: String) -> String {
         string
@@ -216,21 +241,53 @@ public struct RichTextEditorView {
     public final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate, @unchecked Sendable {
         var parent: RichTextEditorView
         var webView: WKWebView?
-        fileprivate(set) var editorResourceURL: URL?
         #if canImport(UIKit)
         var accessoryView: FormattingAccessoryView?
         #endif
         var lastContentFromJS: String = ""
         var isEditorReady = false
-        var hasReceivedEditorReady = false
         var currentTheme: String?
-        private var isInitializingEditor = false
+        private enum Initialization {
+            case idle
+            case loading
+            case enabling(latestEdit: String?)
+        }
+        private var initialization = Initialization.idle
+        private var acceptsEditorReadiness = false
+        private var activeNavigation: WKNavigation?
+        private(set) var editorResourceURL: URL?
         let bridgeGeneration = UUID().uuidString
+        private var editorPageGeneration: String?
         private(set) var contentGeneration = UUID().uuidString
         private var pendingContent: String?
 
         init(_ parent: RichTextEditorView) {
             self.parent = parent
+        }
+
+        func loadEditor(in webView: WKWebView, resourceURL: URL? = Bundle.module.url(
+            forResource: "tiptap-editor", withExtension: "html", subdirectory: "RichTextEditor"
+        )) {
+            guard self.webView === webView else { return }
+            editorResourceURL = resourceURL
+            guard let resourceURL, let navigation = webView.loadFileURL(
+                resourceURL, allowingReadAccessTo: resourceURL.deletingLastPathComponent()
+            ) else {
+                // makeUIView/makeNSView may still be updating SwiftUI.
+                let generation = contentGeneration
+                Task { @MainActor [weak self, weak webView] in
+                    guard let self, let webView, self.webView === webView,
+                          self.contentGeneration == generation else { return }
+                    self.reportFailure(.editorResourceUnavailable, in: webView)
+                }
+                return
+            }
+            activeNavigation = navigation
+        }
+
+        private func reportFailure(_ failure: RichTextEditorFailure, in webView: WKWebView) {
+            retireEditorPage(in: webView)
+            parent.onEditorFailure?(failure)
         }
 
         public func userContentController(
@@ -240,31 +297,26 @@ public struct RichTextEditorView {
             guard let webView, message.webView === webView, message.frameInfo.isMainFrame else { return }
             switch message.name {
             case "contentChanged":
-                // Initialization publishes its normalized result once, before readiness.
-                // TipTap can also emit contentChanged while setContent is in flight.
-                if isEditorReady,
-                   let payload = message.body as? [String: Any],
-                   payload["bridgeGeneration"] as? String == bridgeGeneration,
-                   payload["contentGeneration"] as? String == contentGeneration,
-                   let html = payload["html"] as? String {
-                    // A binding can change before SwiftUI delivers its next
-                    // representable update. Adopt that native target first,
-                    // instead of overwriting it with an already queued edit.
-                    guard parent.htmlContent.utf8.elementsEqual((pendingContent ?? lastContentFromJS).utf8) else {
-                        replaceContentIfNeeded(parent.htmlContent, force: false)
-                        return
-                    }
-                    pendingContent = nil
-                    lastContentFromJS = html
-                    parent.htmlContent = html
+                // Native loads publish normalization through their completion.
+                // Only edits arrive here, potentially while a load is in flight.
+                guard let payload = message.body as? [String: Any],
+                      payload["bridgeGeneration"] as? String == bridgeGeneration,
+                      payload["contentGeneration"] as? String == contentGeneration,
+                      let html = payload["html"] as? String else { return }
+                if case .enabling = initialization {
+                    // Input can start before WebKit returns the enablement result.
+                    // Each edit is a full snapshot. Publish it after the baseline.
+                    initialization = .enabling(latestEdit: html)
+                } else if isEditorReady {
+                    receiveEdit(html)
                 }
 
             case "editorReady":
-                guard !isEditorReady, !isInitializingEditor,
+                guard acceptsEditorReadiness, !isEditorReady, case .idle = initialization,
                       let payload = message.body as? [String: Any],
-                      payload["bridgeGeneration"] as? String == bridgeGeneration else { return }
-                hasReceivedEditorReady = true
-                initializeEditor()
+                      payload["bridgeGeneration"] as? String == bridgeGeneration,
+                      let pageGeneration = payload["pageGeneration"] as? String else { return }
+                initializeEditor(pageGeneration: pageGeneration)
 
             case "editorHeightChanged":
                 break
@@ -274,31 +326,51 @@ public struct RichTextEditorView {
             }
         }
 
+        private func receiveEdit(_ html: String) {
+            // A binding can change before SwiftUI delivers its next
+            // representable update. Adopt that native target first,
+            // instead of overwriting it with an already queued edit.
+            guard RichTextEditorView.hasIdenticalHTMLBytes(parent.htmlContent, pendingContent ?? lastContentFromJS) else {
+                replaceContentIfNeeded(parent.htmlContent, force: false)
+                return
+            }
+            pendingContent = nil
+            lastContentFromJS = html
+            parent.htmlContent = html
+        }
+
         func replaceContentIfNeeded(_ content: String, force: Bool) {
-            // HTML attributes can contain distinct URL paths whose Unicode text
-            // is canonically equivalent. Compare the serialized bytes throughout.
             // Compare with the pending native target too: A → B → A must retire
             // B even when A still equals the last delivered JavaScript value.
-            guard let webView, force || !content.utf8.elementsEqual((pendingContent ?? lastContentFromJS).utf8) else { return }
+            guard let webView, let pageGeneration = editorPageGeneration,
+                  force || !RichTextEditorView.hasIdenticalHTMLBytes(content, pendingContent ?? lastContentFromJS) else { return }
             let generation = beginContentReplacement(content, in: webView)
             let escaped = RichTextEditorView.escapeForJS(content)
-            webView.evaluateJavaScript("window.setContent('\(escaped)', '\(generation)'); window.getContent()") { [weak self, weak webView] result, error in
+            let escapedPage = RichTextEditorView.escapeForJS(pageGeneration)
+            let script = """
+                (() => {
+                    if (!window.isEditorPageGeneration?.('\(escapedPage)')) return null
+                    window.loadContent('\(escaped)', '\(generation)')
+                    return window.getContent()
+                })()
+                """
+            webView.evaluateJavaScript(script) { [weak self, weak webView] result, error in
                 guard let self, let webView, self.webView === webView,
                       self.contentGeneration == generation else { return }
-                // A no-op setContent need not emit an update. Publish its
-                // normalization only while the requested binding value remains
+                // Loading is silent. Publish normalization only while its binding remains
                 // current; a later native value or user edit owns its own result.
-                guard error == nil, let html = result as? String else {
-                    self.pendingContent = nil
+                guard self.pendingContent != nil else { return }
+                guard RichTextEditorView.hasIdenticalHTMLBytes(self.parent.htmlContent, content) else {
+                    self.replaceContentIfNeeded(self.parent.htmlContent, force: false)
                     return
                 }
-                guard self.parent.htmlContent.utf8.elementsEqual(content.utf8) else {
-                    self.replaceContentIfNeeded(self.parent.htmlContent, force: false)
+                guard error == nil, let html = result as? String else {
+                    self.reportFailure(.initializationFailed, in: webView)
                     return
                 }
                 self.pendingContent = nil
                 self.lastContentFromJS = html
-                if !self.parent.htmlContent.utf8.elementsEqual(html.utf8) { self.parent.htmlContent = html }
+                if !RichTextEditorView.hasIdenticalHTMLBytes(self.parent.htmlContent, html) { self.parent.htmlContent = html }
             }
         }
 
@@ -306,57 +378,185 @@ public struct RichTextEditorView {
             // Retire queued edits before submitting the asynchronous replacement.
             contentGeneration = UUID().uuidString
             pendingContent = content
-            parent.editorContext?.bind(to: webView, contentGeneration: contentGeneration)
+            if isEditorReady {
+                parent.editorContext?.bind(to: webView, contentGeneration: contentGeneration)
+            }
             return contentGeneration
         }
 
-        func retryInitializeEditorIfNeeded() {
-            guard hasReceivedEditorReady, !isEditorReady, !isInitializingEditor else { return }
-            initializeEditor()
-        }
-
-        private func initializeEditor() {
+        private func initializeEditor(pageGeneration: String) {
             guard let webView else { return }
-            isInitializingEditor = true
+            initialization = .loading
+            editorPageGeneration = pageGeneration
             let theme = parent.colorScheme == .dark ? "dark" : "light"
             currentTheme = theme
             let content = parent.htmlContent
+            let documentID = parent.documentID
+            let editorContext = parent.editorContext
             let generation = beginContentReplacement(content, in: webView)
             let escaped = RichTextEditorView.escapeForJS(content)
-            webView.evaluateJavaScript("window.setTheme('\(theme)'); window.setContent('\(escaped)', '\(generation)'); window.getContent()") { [weak self, weak webView] result, error in
+            let escapedPage = RichTextEditorView.escapeForJS(pageGeneration)
+            let script = """
+                (() => {
+                    if (!window.isEditorPageGeneration('\(escapedPage)')) return { retired: true }
+                    // Retrying initialization on the same page can reuse an enabled editor.
+                    if (document.querySelector('#editor .ProseMirror')?.isContentEditable) window.setEditable(false)
+                    window.setTheme('\(theme)')
+                    window.loadContent('\(escaped)', '\(generation)')
+                    return window.getContent()
+                })()
+                """
+            webView.evaluateJavaScript(script) { [weak self, weak webView] result, error in
                 guard let self, let webView, self.webView === webView,
                       self.contentGeneration == generation else { return }
-                self.isInitializingEditor = false
                 self.pendingContent = nil
-                guard error == nil else { return }
-                // The binding may change while WebKit initializes. Never replace its
-                // newer value with the normalization of the previous content.
-                guard self.parent.htmlContent.utf8.elementsEqual(content.utf8) else {
-                    self.initializeEditor()
+                if (result as? [String: Bool])?["retired"] == true {
+                    // A retired page's readiness can arrive after navigation.
+                    // Ask the current page to announce itself again if its
+                    // original announcement raced this stale initialization.
+                    self.initialization = .idle
+                    self.editorPageGeneration = nil
+                    self.requestEditorReady(in: webView)
                     return
                 }
-                if let html = result as? String {
-                    self.lastContentFromJS = html
-                    self.parent.htmlContent = html
+                // The binding may change while WebKit initializes. Never replace its
+                // newer value with the normalization of the previous content.
+                guard self.parent.documentID == documentID,
+                      self.parent.editorContext === editorContext,
+                      RichTextEditorView.hasIdenticalHTMLBytes(self.parent.htmlContent, content) else {
+                    self.initializeEditor(pageGeneration: pageGeneration)
+                    return
                 }
-                guard self.webView === webView else { return }
+                guard error == nil, let html = result as? String else {
+                    self.reportFailure(.initializationFailed, in: webView)
+                    return
+                }
+                self.enableEditing(in: webView, pageGeneration: pageGeneration, content: content, normalizedHTML: html)
+            }
+        }
+
+        private func enableEditing(
+            in webView: WKWebView, pageGeneration: String, content: String, normalizedHTML: String
+        ) {
+            let generation = contentGeneration
+            let documentID = parent.documentID
+            let editorContext = parent.editorContext
+            let escapedPage = RichTextEditorView.escapeForJS(pageGeneration)
+            initialization = .enabling(latestEdit: nil)
+            // The bundled setter returns undefined. Verify the actual editor
+            // before publishing normalization or opening the command channel.
+            webView.evaluateJavaScript("""
+                (() => {
+                    if (!window.isEditorPageGeneration('\(escapedPage)') ||
+                        !window.isEditorContentGeneration('\(generation)')) return false
+                    window.setEditable(true)
+                    return document.querySelector('#editor .ProseMirror')?.isContentEditable === true
+                })()
+                """) { [weak self, weak webView] result, error in
+                guard let self, let webView, self.webView === webView,
+                      self.contentGeneration == generation,
+                      case let .enabling(latestEdit) = self.initialization else { return }
+                guard self.parent.documentID == documentID,
+                      self.parent.editorContext === editorContext,
+                      RichTextEditorView.hasIdenticalHTMLBytes(self.parent.htmlContent, content) else {
+                    self.initializeEditor(pageGeneration: pageGeneration)
+                    return
+                }
+                guard error == nil, result as? Bool == true else {
+                    self.reportFailure(.initializationFailed, in: webView)
+                    return
+                }
+                self.lastContentFromJS = normalizedHTML
+                self.parent.htmlContent = normalizedHTML
+                guard self.webView === webView, self.contentGeneration == generation else { return }
+                self.initialization = .idle
+                self.parent.editorContext?.bind(to: webView, contentGeneration: generation)
                 self.isEditorReady = true
                 self.parent.onEditorReady?()
+                guard let latestEdit, self.webView === webView, self.contentGeneration == generation else { return }
+                self.receiveEdit(latestEdit)
             }
         }
 
         func installBridge(in controller: WKUserContentController) {
-            var bridgeSource = RichTextEditorView.ios15CompatibilityPolyfillScript
-            bridgeSource += "\nwindow.__tipTapBridgeGeneration = '\(bridgeGeneration)';"
+            var source = RichTextEditorView.ios15CompatibilityPolyfillScript
+            source += "\nwindow.__tipTapBridgeGeneration = '\(bridgeGeneration)';"
             if let placeholder = parent.placeholder {
-                let escapedPlaceholder = RichTextEditorView.escapeForJS(placeholder)
-                bridgeSource += " window.__tipTapPlaceholder = '\(escapedPlaceholder)';"
+                source += "\nwindow.__tipTapPlaceholder = '\(RichTextEditorView.escapeForJS(placeholder))';"
             }
             controller.addUserScript(WKUserScript(
-                source: bridgeSource,
+                source: source,
                 injectionTime: .atDocumentStart,
                 forMainFrameOnly: true
             ))
+        }
+
+        private func retireEditorPage(in webView: WKWebView) {
+            acceptsEditorReadiness = false
+            activeNavigation = nil
+            isEditorReady = false
+            initialization = .idle
+            editorPageGeneration = nil
+            contentGeneration = UUID().uuidString
+            pendingContent = nil
+            currentTheme = nil
+            parent.editorContext?.bind(to: webView, contentGeneration: nil)
+        }
+
+        public func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
+            guard self.webView === webView else { return }
+            retireEditorPage(in: webView)
+            activeNavigation = navigation
+        }
+
+        private func resumeEditorPage(in webView: WKWebView, navigation: WKNavigation?) {
+            guard self.webView === webView, let navigation, activeNavigation === navigation else { return }
+            activeNavigation = nil
+            acceptsEditorReadiness = true
+            // Old JavaScript can remain executable during provisional loading.
+            // Wait for navigation to finish before accepting any page's readiness,
+            // then request a fresh announcement in case onCreate ran earlier.
+            requestEditorReady(in: webView)
+        }
+
+        private func requestEditorReady(in webView: WKWebView) {
+            let generation = contentGeneration
+            // The bundle may be missing or the constructor may have thrown.
+            // In the latter case requestEditorReady exists but silently does nothing.
+            webView.evaluateJavaScript("""
+                window.requestEditorReady()
+                Boolean(document.querySelector('#editor [contenteditable]'))
+                """) { [weak self, weak webView] result, error in
+                    guard let self, let webView, self.webView === webView,
+                          self.contentGeneration == generation, self.acceptsEditorReadiness else { return }
+                    if error != nil || result as? Bool != true {
+                        self.reportFailure(.initializationFailed, in: webView)
+                    }
+                }
+        }
+
+        public func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+            resumeEditorPage(in: webView, navigation: navigation)
+        }
+
+        public func webView(
+            _ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error
+        ) {
+            // A failed provisional navigation may leave the previous document
+            // alive. Reinitialize that page from the latest native binding.
+            resumeEditorPage(in: webView, navigation: navigation)
+        }
+
+        public func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+            resumeEditorPage(in: webView, navigation: navigation)
+        }
+
+        public func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+            guard self.webView === webView else { return }
+            // Keep the latest native binding; JavaScript history died with the
+            // page. Reload the bundled editor even if the first load never committed.
+            retireEditorPage(in: webView)
+            loadEditor(in: webView)
         }
 
         @MainActor

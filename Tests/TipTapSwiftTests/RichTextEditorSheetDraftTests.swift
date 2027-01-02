@@ -2,6 +2,47 @@ import Testing
 @testable import TipTapSwift
 
 @MainActor
+@Test func htmlSourceIdentityUsesExactUTF8RatherThanCanonicalEquality() {
+    let composed = "<p>\u{304C}</p>"
+    let decomposed = "<p>\u{304B}\u{3099}</p>"
+    #expect(composed == decomposed)
+    #expect(composed.utf16.count != decomposed.utf16.count)
+    #expect(!RichTextEditorView.hasIdenticalHTMLBytes(composed, decomposed))
+    #expect(RichTextEditorView.hasIdenticalHTMLBytes(composed, composed))
+}
+
+
+@MainActor
+@Test func canonicalEquivalentDraftEditCommitsItsExactBytes() {
+    let original = "<p>\u{304C}</p>"
+    let edited = "<p>\u{304B}\u{3099}</p>"
+    let store = RichTextEditorSheetDraftStore(htmlContent: original)
+    store.syncFromEditor(original)
+    store.beginTrackingEdits()
+    store.syncFromEditor(edited)
+
+    #expect(store.hasEdits)
+    #expect(store.commit().utf8.elementsEqual(edited.utf8))
+    #expect(!store.commit().utf8.elementsEqual(original.utf8))
+
+    store.syncFromEditor(original)
+    #expect(!store.hasEdits)
+    #expect(store.commit().utf8.elementsEqual(original.utf8))
+}
+
+@MainActor
+@Test func initialCanonicalNormalizationStillPreservesOriginalSourceOnCommit() {
+    let original = "<p>\u{304C}</p>"
+    let normalized = "<p>\u{304B}\u{3099}</p>"
+    let store = RichTextEditorSheetDraftStore(htmlContent: original)
+    store.syncFromEditor(normalized)
+    store.beginTrackingEdits()
+
+    #expect(!store.hasEdits)
+    #expect(store.commit().utf8.elementsEqual(original.utf8))
+}
+
+@MainActor
 @Test func draftStoreStartsWithOriginalHTML() {
     let original = "<p>Start</p>"
     let store = RichTextEditorSheetDraftStore(htmlContent: original)
@@ -92,6 +133,13 @@ import Testing
 }
 
 @MainActor
+@Test func escapeForJSEscapesLineAndParagraphSeparatorsAndQuotesLiterally() {
+    let raw = "a\\b'c\nd\re\u{2028}f\u{2029}g"
+    let escaped = RichTextEditorView.escapeForJS(raw)
+    #expect(escaped == "a\\\\b\\'c\\nd\\re\\u2028f\\u2029g")
+}
+
+@MainActor
 @Test func commitCanNormalizeEditorBoilerplateHTMLForPlainTextFields() {
     let store = RichTextEditorSheetDraftStore(htmlContent: "plain definition")
 
@@ -161,23 +209,6 @@ import Testing
 }
 
 @MainActor
-@Test func canonicalEquivalentURLChangeIsAnExactBodyEdit() {
-    let original = "<p><a href=\"https://example.com/caf\u{00e9}\">Link</a></p>"
-    let replacement = "<p><a href=\"https://example.com/cafe\u{0301}\">Link</a></p>"
-    let store = RichTextEditorSheetDraftStore(htmlContent: original)
-    store.syncFromEditor(original)
-    store.beginTrackingEdits()
-
-    store.syncFromEditor(replacement)
-
-    #expect(store.hasEdits)
-    #expect(Array(store.commit().utf8) == Array(replacement.utf8))
-    store.syncFromEditor(original)
-    #expect(!store.hasEdits)
-    #expect(Array(store.commit().utf8) == Array(original.utf8))
-}
-
-@MainActor
 @Test func firstInteractiveEditIsTrackedImmediately() {
     let store = RichTextEditorSheetDraftStore(htmlContent: "<p>Original</p>")
     store.beginTrackingEdits()
@@ -199,6 +230,493 @@ import WebKit
 import XCTest
 
 final class RichTextEditorReadinessTests: XCTestCase {
+
+    @MainActor
+    func testRenamePreservesLastTitleAndIgnoresLateEditsDuringSave() {
+        func rename(_ newTitle: String, current: String = "Renamed", saving: Bool = false) -> String? {
+            RichTextEditorSheet.acceptedRename(
+                newTitle, currentTitle: current, originalTitle: "Original", isSaving: saving
+            )
+        }
+        XCTAssertEqual(rename("  Changed  "), "Changed")
+        XCTAssertEqual(rename("  "), "Renamed")
+        XCTAssertEqual(rename("", current: "  "), "Original")
+        XCTAssertNil(rename("Too late", saving: true))
+        XCTAssertNil(rename("", saving: true))
+    }
+
+    @MainActor
+    func testMissingResourceReportsOnlyForTheCurrentLoad() async {
+        let failed = expectation(description: "Current resource lookup failed")
+        var failures: [RichTextEditorFailure] = []
+        let coordinator = RichTextEditorView(
+            htmlContent: .constant("<p>Draft</p>"),
+            onEditorFailure: {
+                failures.append($0)
+                failed.fulfill()
+            }
+        ).makeCoordinator()
+        let webView = WKWebView(frame: .zero)
+        coordinator.webView = webView
+        coordinator.loadEditor(in: webView, resourceURL: nil)
+        coordinator.webView(webView, didStartProvisionalNavigation: nil)
+        let currentGeneration = coordinator.contentGeneration
+        await Task.yield()
+        XCTAssertTrue(failures.isEmpty)
+        XCTAssertEqual(coordinator.contentGeneration, currentGeneration)
+        coordinator.loadEditor(in: webView, resourceURL: nil)
+        await fulfillment(of: [failed], timeout: 2)
+        XCTAssertEqual(failures, [.editorResourceUnavailable])
+        XCTAssertNotEqual(coordinator.contentGeneration, currentGeneration)
+        XCTAssertFalse(coordinator.isEditorReady)
+    }
+
+    @MainActor
+    func testBrokenEditorScriptAndInvalidNormalizationKeepDraftForRetry() async throws {
+        let store = RichTextEditorSheetDraftStore(htmlContent: "<p>Original</p>")
+        let context = EditorContext()
+        let ready = expectation(description: "Bundled editor loaded")
+        let edited = expectation(description: "Unsaved edit reached the draft")
+        let missingBundle = expectation(description: "Missing JavaScript bundle")
+        let invalidHTML = expectation(description: "Invalid HTML returned by initialization")
+        let throwingSetter = expectation(description: "Enabling input threw")
+        let ignoredSetter = expectation(description: "Editor stayed read-only")
+        let recovered = expectation(description: "Bundled editor recovered the draft")
+        var readinessCount = 0
+        var writes: [String] = []
+        var failures: [RichTextEditorFailure] = []
+        let mounted = MountedEditorView(RichTextEditorView(
+            htmlContent: Binding(get: { store.draftHTMLContent }, set: { html in
+                writes.append(html)
+                let wasEdited = store.hasEdits
+                store.syncFromEditor(html)
+                if !wasEdited && store.hasEdits { edited.fulfill() }
+            }),
+            editorContext: context,
+            onEditorFailure: {
+                failures.append($0)
+                switch failures.count {
+                case 1: missingBundle.fulfill()
+                case 2: invalidHTML.fulfill()
+                case 3: throwingSetter.fulfill()
+                case 4: ignoredSetter.fulfill()
+                default: XCTFail("Unexpected additional failure")
+                }
+            },
+            onEditorReady: {
+                store.beginTrackingEdits()
+                readinessCount += 1
+                switch readinessCount {
+                case 1: ready.fulfill()
+                case 2: recovered.fulfill()
+                default: XCTFail("Unexpected additional readiness event")
+                }
+            }
+        ))
+        defer { mounted.close() }
+        await fulfillment(of: [ready], timeout: 15)
+        let webView = try XCTUnwrap(context.webView)
+        let coordinator = try XCTUnwrap(webView.navigationDelegate as? RichTextEditorView.Coordinator)
+        XCTAssertFalse(store.hasEdits)
+        context.replaceContent(with: "<p>Unsaved</p>")
+        await fulfillment(of: [edited], timeout: 5)
+        XCTAssertEqual(store.commit(), "<p>Unsaved</p>")
+        let writesBeforeFailures = writes
+
+        webView.loadHTMLString("<div id='editor'></div>", baseURL: nil)
+        await fulfillment(of: [missingBundle], timeout: 15)
+        XCTAssertFalse(coordinator.isEditorReady)
+        XCTAssertEqual(failures, [.initializationFailed])
+        XCTAssertEqual(readinessCount, 1)
+        XCTAssertEqual(store.commit(), "<p>Unsaved</p>")
+
+        webView.loadHTMLString("""
+            <div id="editor"><div contenteditable="false"></div></div>
+            <script>
+            window.requestEditorReady = () => window.webkit.messageHandlers.editorReady.postMessage({
+                bridgeGeneration: window.__tipTapBridgeGeneration, pageGeneration: 'invalid-content'
+            })
+            window.isEditorPageGeneration = () => true
+            window.setTheme = window.loadContent = () => {}
+            window.getContent = () => {
+                window.normalizationAttempted = true
+                return null
+            }
+            </script>
+            """, baseURL: nil)
+        await fulfillment(of: [invalidHTML], timeout: 15)
+        let attempted = try await webView.evaluateJavaScript("window.normalizationAttempted") as? Bool
+        XCTAssertEqual(attempted, true)
+        XCTAssertEqual(failures, [.initializationFailed, .initializationFailed])
+        XCTAssertEqual(readinessCount, 1)
+        XCTAssertFalse(coordinator.isEditorReady)
+        XCTAssertEqual(store.commit(), "<p>Unsaved</p>")
+
+        for (setter, failed) in [("throw new Error('Cannot edit')", throwingSetter), ("return", ignoredSetter)] {
+            webView.loadHTMLString("""
+                <div id="editor"><div class="ProseMirror" contenteditable="false"></div></div>
+                <script>
+                window.requestEditorReady = () => window.webkit.messageHandlers.editorReady.postMessage({
+                    bridgeGeneration: window.__tipTapBridgeGeneration, pageGeneration: 'read-only'
+                })
+                window.isEditorPageGeneration = () => true
+                window.setTheme = () => {}
+                window.loadContent = (_, generation) => { window.generation = generation }
+                window.isEditorContentGeneration = value => value === window.generation
+                window.getContent = () => '<p>Failed normalization</p>'
+                window.setEditable = () => {
+                    window.enableAttempted = true
+                    window.webkit.messageHandlers.contentChanged.postMessage({
+                        bridgeGeneration: window.__tipTapBridgeGeneration,
+                        contentGeneration: window.generation, html: '<p>Failed edit</p>'
+                    })
+                    \(setter)
+                }
+                </script>
+                """, baseURL: nil)
+            await fulfillment(of: [failed], timeout: 15)
+            let attempted = try await webView.evaluateJavaScript("window.enableAttempted") as? Bool
+            XCTAssertEqual(attempted, true)
+            XCTAssertEqual(failures.last, .initializationFailed)
+            XCTAssertFalse(coordinator.isEditorReady)
+            XCTAssertEqual(readinessCount, 1)
+            XCTAssertEqual(writes, writesBeforeFailures)
+            XCTAssertEqual(store.commit(), "<p>Unsaved</p>")
+        }
+
+        coordinator.loadEditor(in: webView)
+        await fulfillment(of: [recovered], timeout: 15)
+        XCTAssertEqual(readinessCount, 2)
+        XCTAssertEqual(failures.count, 4)
+        XCTAssertTrue(coordinator.isEditorReady)
+        XCTAssertTrue(store.hasEdits)
+        XCTAssertEqual(store.commit(), "<p>Unsaved</p>")
+        let rendered = try await webView.evaluateJavaScript("window.getContent()") as? String
+        XCTAssertEqual(rendered, "<p>Unsaved</p>")
+        let editable = try await webView.evaluateJavaScript("document.querySelector('.tiptap').isContentEditable")
+        XCTAssertEqual(editable as? Bool, true)
+    }
+
+    @MainActor
+    func testHostedEditorKeepsEarlyEditOnlyForCurrentBinding() async throws {
+        let store = RichTextEditorSheetDraftStore(htmlContent: "<p>Original</p>")
+        let context = EditorContext()
+        let ready = expectation(description: "Only the latest baseline reaches readiness")
+        let edited = expectation(description: "The immediate edit follows the baseline")
+        var writes: [String] = []
+        let mounted = MountedEditorView(RichTextEditorView(
+            htmlContent: Binding(get: { store.draftHTMLContent }, set: { html in
+                writes.append(html)
+                store.syncFromEditor(html)
+                if store.hasEdits { edited.fulfill() }
+            }),
+            editorContext: context,
+            onEditorFailure: { XCTFail("Unexpected initialization failure \($0)") },
+            onEditorReady: {
+                XCTAssertEqual(store.draftHTMLContent, "<p>Replacement</p>")
+                store.beginTrackingEdits()
+                ready.fulfill()
+            }
+        ))
+        defer { mounted.close() }
+        let webView = try XCTUnwrap(context.webView)
+        let coordinator = try XCTUnwrap(webView.navigationDelegate as? RichTextEditorView.Coordinator)
+        let controller = webView.configuration.userContentController
+        // Have the real editor publish an edit synchronously as input is enabled,
+        // before WebKit delivers the evaluateJavaScript completion to native code.
+        let readinessRelay = EditorMessageRelay { controller, message in
+            webView.evaluateJavaScript("""
+                (() => {
+                    if (window.editProbeInstalled) return true
+                    window.editProbeInstalled = true
+                    const setEditable = window.setEditable
+                    window.setEditable = value => {
+                        setEditable(value)
+                        if (value) window.setContent(window.getContent() === '<p>Original</p>'
+                            ? '<p>Superseded edit</p>' : '<p>First edit</p>')
+                    }
+                    return true
+                })()
+                """) { _, error in
+                XCTAssertNil(error)
+                coordinator.userContentController(controller, didReceive: message)
+            }
+        }
+        let editRelay = EditorMessageRelay { controller, message in
+            XCTAssertFalse(coordinator.isEditorReady)
+            coordinator.userContentController(controller, didReceive: message)
+            XCTAssertTrue(writes.isEmpty)
+            if (message.body as? [String: Any])?["html"] as? String == "<p>Superseded edit</p>" {
+                store.syncFromEditor("Replacement")
+            }
+        }
+        controller.removeScriptMessageHandler(forName: "editorReady")
+        controller.add(readinessRelay, name: "editorReady")
+        controller.removeScriptMessageHandler(forName: "contentChanged")
+        controller.add(editRelay, name: "contentChanged")
+        defer {
+            controller.removeScriptMessageHandler(forName: "editorReady")
+            controller.removeScriptMessageHandler(forName: "contentChanged")
+        }
+        await fulfillment(of: [ready, edited], timeout: 15, enforceOrder: true)
+        XCTAssertEqual(writes, ["<p>Replacement</p>", "<p>First edit</p>"])
+        XCTAssertTrue(store.hasEdits)
+        XCTAssertEqual(store.commit(), "<p>First edit</p>")
+        let rendered = try await webView.evaluateJavaScript("window.getContent()") as? String
+        XCTAssertEqual(rendered, store.commit())
+    }
+
+    @MainActor
+    func testHostedSaveCapturesHeldEditAndPreservesUndoAndOriginalSource() async throws {
+        let ready = expectation(description: "Editor initialized its normalized baseline")
+        let firstEditReachedDraft = expectation(description: "First edit enabled Done")
+        let original = "<p><b>\u{304C}</b></p>"
+        let baseline = "<p><strong>\u{304C}</strong></p>"
+        let firstEdit = "<p>First edit</p>"
+        let latestEdit = "<p><strong>\u{304B}\u{3099}</strong></p>"
+        let store = RichTextEditorSheetDraftStore(htmlContent: original)
+        let context = EditorContext()
+        let mounted = MountedEditorView(RichTextEditorView(
+            htmlContent: Binding(get: { store.draftHTMLContent }, set: { html in
+                store.syncFromEditor(html)
+                if html == firstEdit { firstEditReachedDraft.fulfill() }
+            }),
+            editorContext: context,
+            onEditorReady: {
+                store.beginTrackingEdits()
+                ready.fulfill()
+            }
+        ))
+        defer { mounted.close() }
+        await fulfillment(of: [ready], timeout: 15)
+        XCTAssertEqual(store.draftHTMLContent, baseline)
+
+        context.replaceContent(with: firstEdit)
+        await fulfillment(of: [firstEditReachedDraft], timeout: 5)
+        XCTAssertTrue(store.hasEdits)
+        let webView = try XCTUnwrap(context.webView)
+        let controller = webView.configuration.userContentController
+        let heldEdit = expectation(description: "Latest edit held before reaching the draft")
+        heldEdit.assertForOverFulfill = false
+        let relay = BridgeMessageCapture(heldEdit) { message in
+            guard let payload = message.body as? [String: Any],
+                  let html = payload["html"] as? String else { return false }
+            return html.utf8.elementsEqual(latestEdit.utf8)
+        }
+        controller.removeScriptMessageHandler(forName: "contentChanged")
+        controller.add(relay, name: "contentChanged")
+        defer { controller.removeScriptMessageHandler(forName: "contentChanged") }
+
+        let saved = expectation(description: "Save captured the queued WebKit edit")
+        context.replaceContent(with: latestEdit)
+        store.save(title: "Title at Save", using: context) { result in
+            defer { saved.fulfill() }
+            guard case let .ready(title, html) = result else { return XCTFail("Capture failed") }
+            XCTAssertEqual(title, "Title at Save")
+            XCTAssertTrue(html.utf8.elementsEqual(latestEdit.utf8))
+        }
+        XCTAssertTrue(store.isSaving)
+        context.replaceContent(with: "<p>Command during Save must not edit the document</p>")
+        store.save(title: "Duplicate Save", using: context) { _ in
+            XCTFail("A pending Save must admit only one request")
+        }
+        await fulfillment(of: [heldEdit, saved], timeout: 5)
+        XCTAssertEqual(store.draftHTMLContent, firstEdit)
+        XCTAssertTrue(store.didCompleteSave)
+        try await assertEditorEditability(false, in: webView)
+        store.endSave()
+        XCTAssertFalse(store.isSaving)
+        try await assertEditorEditability(true, in: webView)
+
+        let history = try await webView.evaluateJavaScript("""
+            (() => {
+                window.undo()
+                const firstUndo = window.getContent()
+                window.redo()
+                const redo = window.getContent()
+                window.undo()
+                window.undo()
+                return [firstUndo, redo, window.getContent()]
+            })()
+            """)
+        let contents = try XCTUnwrap(history as? [String])
+        XCTAssertEqual(contents.first, firstEdit)
+        XCTAssertTrue(try XCTUnwrap(contents.dropFirst().first).utf8.elementsEqual(latestEdit.utf8))
+        XCTAssertEqual(contents.last, baseline)
+
+        let titleOnly = expectation(description: "Title-only Save preserved the original body bytes")
+        store.save(title: "Renamed", using: context) { result in
+            defer { titleOnly.fulfill() }
+            guard case let .ready(title, html) = result else { return XCTFail("Capture failed") }
+            XCTAssertEqual(title, "Renamed")
+            XCTAssertTrue(html.utf8.elementsEqual(original.utf8))
+        }
+        await fulfillment(of: [titleOnly], timeout: 5)
+        store.endSave()
+    }
+
+    @MainActor
+    func testHostedSaveRejectsUnownedRepliesAndCanRetry() async throws {
+        let ready = expectation(description: "Editor ready for Save")
+        let original = "<p>Original</p>"
+        let store = RichTextEditorSheetDraftStore(htmlContent: original)
+        let context = EditorContext()
+        let mounted = MountedEditorView(RichTextEditorView(
+            htmlContent: Binding(get: { store.draftHTMLContent }, set: { store.syncFromEditor($0) }),
+            editorContext: context,
+            onEditorReady: {
+                store.beginTrackingEdits()
+                ready.fulfill()
+            }
+        ))
+        defer { mounted.close() }
+        await fulfillment(of: [ready], timeout: 15)
+        let webView = try XCTUnwrap(context.webView)
+        let coordinator = try XCTUnwrap(webView.navigationDelegate as? RichTextEditorView.Coordinator)
+        let generation = coordinator.contentGeneration
+
+        let rebound = expectation(description: "Old binding reply was rejected")
+        store.save(title: "Retired binding", using: context) { result in
+            defer { rebound.fulfill() }
+            guard case .editorUnavailable = result else { return XCTFail("Accepted a retired binding") }
+        }
+        XCTAssertTrue(store.isSaving)
+        context.unbind(from: webView)
+        context.bind(to: webView, contentGeneration: generation)
+        await fulfillment(of: [rebound], timeout: 5)
+        XCTAssertFalse(store.isSaving)
+
+        let normalizedOnRetiredBinding = expectation(description: "Rebind during normalization rejected the snapshot")
+        store.save(title: "Retired during normalization", using: context, normalizingWith: { html in
+            context.unbind(from: webView)
+            context.bind(to: webView, contentGeneration: generation)
+            return html
+        }) { result in
+            defer { normalizedOnRetiredBinding.fulfill() }
+            guard case .editorUnavailable = result else { return XCTFail("Accepted a snapshot after rebinding") }
+        }
+        await fulfillment(of: [normalizedOnRetiredBinding], timeout: 5)
+        try await assertEditorEditability(true, in: webView)
+
+        let wrongGeneration = expectation(description: "Reply from a different JavaScript document was rejected")
+        context.bind(to: webView, contentGeneration: UUID().uuidString)
+        store.save(title: "Wrong document", using: context) { result in
+            defer { wrongGeneration.fulfill() }
+            guard case .editorUnavailable = result else { return XCTFail("Accepted a different document") }
+        }
+        await fulfillment(of: [wrongGeneration], timeout: 5)
+        XCTAssertFalse(store.isSaving)
+        XCTAssertEqual(store.draftHTMLContent, original)
+
+        context.bind(to: webView, contentGeneration: generation)
+        _ = try await webView.evaluateJavaScript("""
+            window.originalGetContentForSaveTest = window.getContent
+            window.getContent = () => { throw new Error('Capture failed after suspending input') }
+            true
+            """)
+        let failed = expectation(description: "Capture failure retired Save and restored input")
+        store.save(title: "Broken script", using: context) { result in
+            defer { failed.fulfill() }
+            guard case .editorUnavailable = result else { return XCTFail("Capture should have failed") }
+            XCTAssertFalse(store.isSaving)
+        }
+        await fulfillment(of: [failed], timeout: 5)
+        try await assertEditorEditability(true, in: webView)
+        _ = try await webView.evaluateJavaScript("""
+            window.getContent = window.originalGetContentForSaveTest
+            delete window.originalGetContentForSaveTest
+            """)
+
+        store.save(title: "Keep Editing", using: context) { _ in
+            XCTFail("A canceled Save must not complete")
+        }
+        store.cancelPendingSave()
+        try await assertEditorEditability(true, in: webView)
+
+        store.save(title: "Canceled", using: context) { _ in
+            XCTFail("A canceled Save must not complete")
+        }
+        XCTAssertTrue(store.isSaving)
+        store.cancelPendingSave()
+        let retry = expectation(description: "A fresh Save completed")
+        store.save(title: "Retry", using: context) { result in
+            defer { retry.fulfill() }
+            guard case let .ready(title, html) = result else { return XCTFail("Retry failed") }
+            XCTAssertEqual(title, "Retry")
+            XCTAssertEqual(html, original)
+        }
+        await fulfillment(of: [retry], timeout: 5)
+        XCTAssertTrue(store.didCompleteSave)
+        try await assertEditorEditability(false, in: webView)
+        store.endSave()
+        try await assertEditorEditability(true, in: webView)
+        XCTAssertFalse(store.isSaving)
+    }
+
+    @MainActor
+    private func assertEditorEditability(
+        _ expected: Bool, in webView: WKWebView, file: StaticString = #filePath, line: UInt = #line
+    ) async throws {
+        let editable = try await webView.evaluateJavaScript("document.querySelector('.tiptap').isContentEditable")
+        XCTAssertEqual(editable as? Bool, expected, file: file, line: line)
+    }
+
+    @MainActor
+    func testTitleOnlySaveBeforeReadinessHonorsCancellationDuringNormalization() {
+        let original = "<p><b>Original</b></p>"
+        let store = RichTextEditorSheetDraftStore(htmlContent: original)
+        let context = EditorContext()
+        var didNormalize = false
+        store.save(title: "Canceled", using: context, normalizingWith: { html in
+            didNormalize = true
+            store.cancelPendingSave()
+            return html
+        }) { _ in
+            XCTFail("Normalization retired this Save")
+        }
+        XCTAssertTrue(didNormalize)
+        XCTAssertFalse(store.isSaving)
+
+        var didSave = false
+        store.save(title: "Renamed", using: context) { result in
+            didSave = true
+            guard case let .ready(title, html) = result else { return XCTFail("Title-only Save failed") }
+            XCTAssertEqual(title, "Renamed")
+            XCTAssertEqual(html, original)
+        }
+        XCTAssertTrue(didSave)
+        store.endSave()
+    }
+
+    @MainActor
+    func testHostedEditorLoadsCanonicalEquivalentButByteDistinctNativeBaseline() async throws {
+        let ready = expectation(description: "Composed baseline loaded")
+        let composed = "<p>\u{304C}</p>"
+        let decomposed = "<p>\u{304B}\u{3099}</p>"
+        var content = composed
+        let context = EditorContext()
+        let mounted = MountedEditorView(RichTextEditorView(
+            htmlContent: Binding(get: { content }, set: { content = $0 }),
+            documentID: "same-document", editorContext: context,
+            onEditorReady: { ready.fulfill() }
+        ))
+        defer { mounted.close() }
+        await fulfillment(of: [ready], timeout: 15)
+        let webView = try XCTUnwrap(context.webView)
+        let coordinator = try XCTUnwrap(webView.navigationDelegate as? RichTextEditorView.Coordinator)
+        let oldGeneration = coordinator.contentGeneration
+
+        content = decomposed
+        coordinator.replaceContentIfNeeded(content, force: false)
+
+        XCTAssertNotEqual(coordinator.contentGeneration, oldGeneration)
+        let loadResult = try await webView.evaluateJavaScript("window.getContent()")
+        let loaded = try XCTUnwrap(loadResult as? String)
+        XCTAssertTrue(loaded.utf8.elementsEqual(decomposed.utf8))
+        XCTAssertTrue(content.utf8.elementsEqual(decomposed.utf8))
+        let canUndo = try await webView.evaluateJavaScript("window.undo()") as? Bool
+        XCTAssertEqual(canUndo, false)
+    }
 
     @MainActor
     func testHostedEditorReplacesCanonicallyEquivalentURLBytes() async throws {
@@ -233,96 +751,356 @@ final class RichTextEditorReadinessTests: XCTestCase {
     }
 
     @MainActor
-    func testHostedEditorKeepsExactURLBindingChangedDuringInitialization() async throws {
-        let ready = expectation(description: "Latest initialization completes")
-        let original = "<p><a href=\"https://example.com/caf\u{00e9}\">Link</a></p>"
-        let replacement = "<p><a href=\"https://example.com/cafe\u{0301}\">Link</a></p>"
-        var content = original
+    func testQueuedEditCannotOverwriteByteDistinctNativeChangeBeforeViewUpdate() async throws {
+        let ready = expectation(description: "Composed baseline loaded")
+        let held = expectation(description: "Old edit intercepted")
+        let composed = "<p>\u{304C}</p>"
+        let decomposed = "<p>\u{304B}\u{3099}</p>"
+        var content = composed
+        let context = EditorContext()
+        let mounted = MountedEditorView(RichTextEditorView(
+            htmlContent: Binding(get: { content }, set: { content = $0 }),
+            documentID: "same-document", editorContext: context,
+            onEditorReady: { ready.fulfill() }
+        ))
+        defer { mounted.close() }
+        await fulfillment(of: [ready], timeout: 15)
+        let webView = try XCTUnwrap(context.webView)
+        let coordinator = try XCTUnwrap(webView.navigationDelegate as? RichTextEditorView.Coordinator)
+        let controller = webView.configuration.userContentController
+        let oldGeneration = coordinator.contentGeneration
+        var heldMessage: WKScriptMessage?
+        let relay = EditorMessageRelay { _, message in
+            if heldMessage == nil {
+                heldMessage = message
+                held.fulfill()
+            }
+        }
+        controller.removeScriptMessageHandler(forName: "contentChanged")
+        controller.add(relay, name: "contentChanged")
+        defer { controller.removeScriptMessageHandler(forName: "contentChanged") }
+        context.replaceContent(with: "<p>Queued old edit</p>")
+        await fulfillment(of: [held], timeout: 5)
+
+        content = decomposed
+        coordinator.userContentController(controller, didReceive: try XCTUnwrap(heldMessage))
+
+        XCTAssertTrue(content.utf8.elementsEqual(decomposed.utf8))
+        XCTAssertNotEqual(coordinator.contentGeneration, oldGeneration)
+        let loadResult = try await webView.evaluateJavaScript("window.getContent()")
+        let loaded = try XCTUnwrap(loadResult as? String)
+        XCTAssertTrue(loaded.utf8.elementsEqual(decomposed.utf8))
+    }
+
+    @MainActor
+    func testHostedEditorLoadsBaselineWithoutUpdatesOrUndoAndSeparatesReplacementEdits() async throws {
+        let ready = expectation(description: "Baseline loaded")
+        var content = "<p>Baseline</p>"
+        let context = EditorContext()
+        let mounted = MountedEditorView(RichTextEditorView(
+            htmlContent: Binding(get: { content }, set: { content = $0 }),
+            documentID: "document", editorContext: context,
+            onEditorReady: { ready.fulfill() }
+        ))
+        defer { mounted.close() }
+        let webView = try XCTUnwrap(context.webView)
+        let coordinator = try XCTUnwrap(webView.navigationDelegate as? RichTextEditorView.Coordinator)
+        var updateCount = 0
+        let relay = EditorMessageRelay { controller, message in
+            updateCount += 1
+            coordinator.userContentController(controller, didReceive: message)
+        }
+        let controller = webView.configuration.userContentController
+        controller.removeScriptMessageHandler(forName: "contentChanged")
+        controller.add(relay, name: "contentChanged")
+        defer { controller.removeScriptMessageHandler(forName: "contentChanged") }
+        await fulfillment(of: [ready], timeout: 15)
+
+        XCTAssertEqual(content, "<p>Baseline</p>")
+        XCTAssertEqual(updateCount, 0, "Loading must not publish an edit event")
+        let canUndoLoad = try await webView.evaluateJavaScript("window.undo()") as? Bool
+        XCTAssertEqual(canUndoLoad, false)
+
+        // These edits occur without an intervening typing-history timeout.
+        let history = try await webView.evaluateJavaScript("""
+            (() => {
+                window.setContent('<p>First rewrite</p>')
+                window.setContent('<p>Second rewrite</p>')
+                const values = []
+                window.undo()
+                values.push(window.getContent())
+                window.undo()
+                values.push(window.getContent())
+                values.push(window.undo())
+                window.redo()
+                values.push(window.getContent())
+                window.redo()
+                values.push(window.getContent())
+                return values
+            })()
+            """) as? [Any]
+        let values = try XCTUnwrap(history)
+        XCTAssertEqual(values[0] as? String, "<p>First rewrite</p>")
+        XCTAssertEqual(values[1] as? String, "<p>Baseline</p>")
+        XCTAssertEqual(values[2] as? Bool, false)
+        XCTAssertEqual(values[3] as? String, "<p>First rewrite</p>")
+        XCTAssertEqual(values[4] as? String, "<p>Second rewrite</p>")
+    }
+
+    @MainActor
+    func testHostedEditorPreservesRedoForEquivalentProgrammaticReplacement() async throws {
+        let ready = expectation(description: "Baseline loaded")
+        var content = "<p><strong>Baseline</strong></p>"
         let context = EditorContext()
         let mounted = MountedEditorView(RichTextEditorView(
             htmlContent: Binding(get: { content }, set: { content = $0 }),
             editorContext: context, onEditorReady: { ready.fulfill() }
         ))
         defer { mounted.close() }
-        let webView = try XCTUnwrap(context.webView)
-        let coordinator = try XCTUnwrap(webView.navigationDelegate as? RichTextEditorView.Coordinator)
-        var didReplace = false
-        let relay = EditorMessageRelay { controller, message in
-            if !didReplace,
-               (message.body as? [String: Any])?["contentGeneration"] as? String == coordinator.contentGeneration {
-                didReplace = true
-                XCTAssertFalse(coordinator.isEditorReady)
-                content = replacement
-            }
-            coordinator.userContentController(controller, didReceive: message)
-        }
-        let controller = webView.configuration.userContentController
-        controller.removeScriptMessageHandler(forName: "contentChanged")
-        controller.add(relay, name: "contentChanged")
-        defer { controller.removeScriptMessageHandler(forName: "contentChanged") }
         await fulfillment(of: [ready], timeout: 15)
-        XCTAssertTrue(didReplace)
-        let href = try await webView.evaluateJavaScript("document.querySelector('.tiptap a').href") as? String
-        XCTAssertEqual(href, "https://example.com/cafe%CC%81")
-        let renderedHTML = try await webView.evaluateJavaScript("window.getContent()") as? String
-        let rendered = try XCTUnwrap(renderedHTML)
-        XCTAssertEqual(Array(content.utf8), Array(rendered.utf8))
+        let webView = try XCTUnwrap(context.webView)
+
+        context.replaceContent(with: "<p>Rewrite</p>")
+        context.undo()
+        // Equivalent HTML must behave like an exact no-op, including preserving
+        // the redo branch and avoiding a phantom undo step with unchanged text.
+        context.replaceContent(with: "<p><b>Baseline</b></p>")
+        let history = try await webView.evaluateJavaScript("""
+            (() => {
+                const values = [window.redo(), window.getContent()]
+                values.push(window.undo(), window.getContent(), window.undo())
+                return values
+            })()
+            """) as? [Any]
+        let values = try XCTUnwrap(history)
+        XCTAssertEqual(values[0] as? Bool, true)
+        XCTAssertEqual(values[1] as? String, "<p>Rewrite</p>")
+        XCTAssertEqual(values[2] as? Bool, true)
+        XCTAssertEqual(values[3] as? String, "<p><strong>Baseline</strong></p>")
+        XCTAssertEqual(values[4] as? Bool, false)
     }
 
     @MainActor
-    func testHostedEditorKeepsExactURLBindingChangedBeforeQueuedCallback() async throws {
-        let ready = expectation(description: "Editor initialized")
-        let replaced = expectation(description: "Pending native target adopted")
-        let published = expectation(description: "Replacement normalization reaches the binding")
-        var content = "<p>Original</p>"
-        let requested = "<p><a href=\"https://example.com/caf\u{00e9}\">Link</a></p>"
-        let replacement = "<p><a href=\"https://example.com/cafe\u{0301}\">Link</a></p>"
+    func testHostedEditorSwitchesEqualHTMLDocumentWithSharedContextAndRejectsRetainedEdits() async throws {
+        let ready = expectation(description: "First document initialized")
+        let edited = expectation(description: "First document edit retained")
+        let undone = expectation(description: "First document returned to shared HTML")
+        var first = "<p>Shared</p>"
+        var second = "<p>Shared</p>"
+        var secondWrites: [String] = []
         let context = EditorContext()
-        var didPublish = false
-        let binding = Binding(get: { content }, set: { html in
-            content = html
-            if !didPublish,
-               Data(html.utf8).range(of: Data("https://example.com/cafe\u{0301}".utf8)) != nil {
-                didPublish = true
-                published.fulfill()
-            }
-        })
         let mounted = MountedEditorView(RichTextEditorView(
-            htmlContent: binding, editorContext: context, onEditorReady: { ready.fulfill() }
+            htmlContent: Binding(get: { first }, set: { first = $0 }),
+            documentID: "first", editorContext: context,
+            onEditorReady: { ready.fulfill() }
         ))
         defer { mounted.close() }
         await fulfillment(of: [ready], timeout: 15)
         let webView = try XCTUnwrap(context.webView)
         let coordinator = try XCTUnwrap(webView.navigationDelegate as? RichTextEditorView.Coordinator)
-        var didReplace = false
+        let oldGeneration = coordinator.contentGeneration
+        let queuedContext = EditorContext()
+        queuedContext.bind(to: webView, contentGeneration: oldGeneration)
+        var retainedEdit: WKScriptMessage?
         let relay = EditorMessageRelay { controller, message in
-            if !didReplace,
-               let payload = message.body as? [String: Any],
-               payload["bridgeGeneration"] as? String == coordinator.bridgeGeneration,
-               payload["contentGeneration"] as? String == coordinator.contentGeneration,
-               let html = payload["html"] as? String,
-               Data(html.utf8).range(of: Data("https://example.com/caf\u{00e9}".utf8)) != nil {
-                didReplace = true
-                content = replacement
-                coordinator.userContentController(controller, didReceive: message)
-                XCTAssertEqual(Array(content.utf8), Array(replacement.utf8))
-                replaced.fulfill()
-                return
-            }
             coordinator.userContentController(controller, didReceive: message)
+            let html = (message.body as? [String: Any])?["html"] as? String
+            if retainedEdit == nil, html == "<p>First document edit</p>" {
+                retainedEdit = message
+                edited.fulfill()
+            } else if html == "<p>Shared</p>" {
+                undone.fulfill()
+            }
         }
         let controller = webView.configuration.userContentController
         controller.removeScriptMessageHandler(forName: "contentChanged")
         controller.add(relay, name: "contentChanged")
         defer { controller.removeScriptMessageHandler(forName: "contentChanged") }
-        content = requested
-        mounted.replace(RichTextEditorView(htmlContent: binding, editorContext: context))
-        await fulfillment(of: [replaced, published], timeout: 5)
-        let href = try await webView.evaluateJavaScript("document.querySelector('.tiptap a').href") as? String
-        XCTAssertEqual(href, "https://example.com/cafe%CC%81")
-        let renderedHTML = try await webView.evaluateJavaScript("window.getContent()") as? String
-        let rendered = try XCTUnwrap(renderedHTML)
-        XCTAssertEqual(Array(content.utf8), Array(rendered.utf8))
+        context.replaceContent(with: "<p>First document edit</p>")
+        await fulfillment(of: [edited], timeout: 5)
+        context.undo()
+        await fulfillment(of: [undone], timeout: 5)
+        XCTAssertEqual(first, second)
+
+        mounted.replace(RichTextEditorView(
+            htmlContent: Binding(get: { second }, set: { second = $0; secondWrites.append($0) }),
+            documentID: "second", editorContext: context
+        ))
+        let deadline = Date().addingTimeInterval(5)
+        while coordinator.contentGeneration == oldGeneration, Date() < deadline {
+            try await Task.sleep(nanoseconds: 10_000_000)
+        }
+        XCTAssertNotEqual(coordinator.contentGeneration, oldGeneration)
+        XCTAssertTrue(mounted.webView === webView)
+        let installed = try await webView.evaluateJavaScript(
+            "window.isEditorContentGeneration('\(coordinator.contentGeneration)')"
+        ) as? Bool
+        XCTAssertEqual(installed, true)
+
+        coordinator.userContentController(controller, didReceive: try XCTUnwrap(retainedEdit))
+        queuedContext.replaceContent(with: "<p>Retired command</p>")
+        let history = try await webView.evaluateJavaScript("[window.undo(), window.redo(), window.getContent()]") as? [Any]
+        let values = try XCTUnwrap(history)
+        XCTAssertEqual(values[0] as? Bool, false)
+        XCTAssertEqual(values[1] as? Bool, false, "The first document's redo must be retired")
+        XCTAssertEqual(values[2] as? String, "<p>Shared</p>")
+        XCTAssertEqual(second, "<p>Shared</p>")
+        XCTAssertTrue(secondWrites.isEmpty, "A document switch must not replay an old edit or an unchanged load")
+    }
+
+    // Race tests deliberately inject an edit-shaped message after a silent load,
+    // before its evaluation completion. Production loads never emit this probe.
+    private var nativeLoadProbe: String {
+        """
+        (() => {
+            const loadContent = window.loadContent
+            window.loadContent = (html, generation) => {
+                loadContent(html, generation)
+                window.webkit.messageHandlers.contentChanged.postMessage({
+                    bridgeGeneration: window.__tipTapBridgeGeneration,
+                    contentGeneration: generation,
+                    html: window.getContent()
+                })
+            }
+            return true
+        })()
+        """
+    }
+
+    @MainActor
+    func testHostedEditorRecoversLatestBindingAfterPageLossAndRejectsRetiredReadiness() async throws {
+        let ready = expectation(description: "Initial page initialized")
+        let edited = expectation(description: "Last edit acknowledged by the binding")
+        let replacementPage = expectation(description: "Replacement page announces readiness")
+        let recovered = expectation(description: "Replacement page restored the current binding")
+        let resumedEdit = expectation(description: "Context works after recovery")
+        var content = "<p>Original</p>"
+        var readinessCount = 0
+        let context = EditorContext()
+        let mounted = MountedEditorView(RichTextEditorView(
+            htmlContent: Binding(get: { content }, set: { html in
+                content = html
+                if html == "<p>Acknowledged edit</p>" { edited.fulfill() }
+                if html == "<p>Editing after recovery</p>" { resumedEdit.fulfill() }
+            }),
+            documentID: "document", editorContext: context,
+            onEditorReady: {
+                readinessCount += 1
+                if readinessCount == 1 { ready.fulfill() }
+                else if readinessCount == 2 { recovered.fulfill() }
+            }
+        ))
+        defer { mounted.close() }
+        let webView = try XCTUnwrap(context.webView)
+        let coordinator = try XCTUnwrap(webView.navigationDelegate as? RichTextEditorView.Coordinator)
+        let controller = webView.configuration.userContentController
+        var firstReady: WKScriptMessage?
+        var lastEdit: WKScriptMessage?
+        var holdReplacementReadiness = false
+        var sawReplacementReadiness = false
+        let readinessRelay = EditorMessageRelay { controller, message in
+            if firstReady == nil { firstReady = message }
+            if holdReplacementReadiness {
+                if !sawReplacementReadiness {
+                    sawReplacementReadiness = true
+                    replacementPage.fulfill()
+                }
+                return
+            }
+            coordinator.userContentController(controller, didReceive: message)
+        }
+        let editRelay = EditorMessageRelay { controller, message in
+            lastEdit = message
+            if !coordinator.isEditorReady {
+                context.replaceContent(with: "<p>Command before native readiness</p>")
+            }
+            coordinator.userContentController(controller, didReceive: message)
+        }
+        controller.removeScriptMessageHandler(forName: "editorReady")
+        controller.add(readinessRelay, name: "editorReady")
+        controller.removeScriptMessageHandler(forName: "contentChanged")
+        controller.add(editRelay, name: "contentChanged")
+        defer {
+            controller.removeScriptMessageHandler(forName: "editorReady")
+            controller.removeScriptMessageHandler(forName: "contentChanged")
+        }
+        await fulfillment(of: [ready], timeout: 15)
+        let oldReady = try XCTUnwrap(firstReady)
+        let oldPage = try XCTUnwrap((oldReady.body as? [String: Any])?["pageGeneration"] as? String)
+        let oldGeneration = coordinator.contentGeneration
+        let retainedContext = EditorContext()
+        retainedContext.bind(to: webView, contentGeneration: oldGeneration)
+        context.replaceContent(with: "<p>Acknowledged edit</p>")
+        await fulfillment(of: [edited], timeout: 5)
+        let oldEdit = try XCTUnwrap(lastEdit)
+
+        holdReplacementReadiness = true
+        // Exercise the public delegate recovery path without killing another
+        // WebKit process in the test runner. It must load a new editor page.
+        coordinator.webViewWebContentProcessDidTerminate(webView)
+        XCTAssertFalse(coordinator.isEditorReady)
+        XCTAssertNotEqual(coordinator.contentGeneration, oldGeneration)
+        // The previous JS document can still be executable while navigation is
+        // provisional. Its readiness must not rearm the retired native page.
+        coordinator.userContentController(controller, didReceive: oldReady)
+        coordinator.userContentController(controller, didReceive: oldEdit)
+        XCTAssertNil(coordinator.currentTheme)
+        await fulfillment(of: [replacementPage], timeout: 15)
+        let awaitingBaseline = try await webView.evaluateJavaScript(
+            "document.querySelector('.tiptap').getAttribute('contenteditable')"
+        ) as? String
+        XCTAssertEqual(awaitingBaseline, "false", "Input must remain disabled until native initialization finishes")
+        XCTAssertEqual(content, "<p>Acknowledged edit</p>")
+        try await webView.evaluateJavaScript(nativeLoadProbe)
+
+        // A newer native value wins even if it arrived while WebKit was down.
+        content = "<p>Latest native value</p>"
+        holdReplacementReadiness = false
+        coordinator.userContentController(controller, didReceive: oldReady)
+        coordinator.userContentController(controller, didReceive: oldEdit)
+        await fulfillment(of: [recovered], timeout: 15)
+        retainedContext.replaceContent(with: "<p>Retired command</p>")
+        let result = try await webView.evaluateJavaScript("""
+            (() => {
+                if (window.isEditorPageGeneration('\(oldPage)')) {
+                    window.loadContent('<p>Retired load</p>', '\(oldGeneration)')
+                }
+                return [window.getContent(), window.undo(), window.redo(),
+                    document.querySelector('.tiptap').getAttribute('contenteditable')]
+            })()
+            """) as? [Any]
+        let values = try XCTUnwrap(result)
+        XCTAssertEqual(values[0] as? String, "<p>Latest native value</p>")
+        XCTAssertEqual(values[1] as? Bool, false)
+        XCTAssertEqual(values[2] as? Bool, false)
+        XCTAssertEqual(values[3] as? String, "true")
+        XCTAssertEqual(content, "<p>Latest native value</p>")
+        XCTAssertEqual(readinessCount, 2)
+        XCTAssertTrue(context.webView === webView)
+        context.replaceContent(with: "<p>Editing after recovery</p>")
+        await fulfillment(of: [resumedEdit], timeout: 5)
+    }
+
+    @MainActor
+    func testEmptyEditorRendersLiteralPlaceholderFromSwift() async throws {
+        let placeholder = "Reader's \\notes\n日本語\u{2028}'; window.unexpectedCode = true; //"
+        let ready = expectation(description: "Empty editor initialized")
+        let context = EditorContext()
+        let mounted = MountedEditorView(RichTextEditorView(
+            htmlContent: .constant(""),
+            placeholder: placeholder,
+            editorContext: context,
+            onEditorReady: { ready.fulfill() }
+        ))
+        defer { mounted.close() }
+        await fulfillment(of: [ready], timeout: 15)
+        let webView = try XCTUnwrap(context.webView)
+        let rendered = try await webView.evaluateJavaScript(
+            "document.querySelector('.tiptap [data-placeholder]')?.getAttribute('data-placeholder')"
+        ) as? String
+        XCTAssertEqual(rendered, placeholder)
+        let unexpected = try await webView.evaluateJavaScript("window.unexpectedCode === true") as? Bool
+        XCTAssertEqual(unexpected, false)
     }
 
     @MainActor
@@ -484,6 +1262,7 @@ final class RichTextEditorReadinessTests: XCTestCase {
         // EditorContext is detached before WebKit executes the command.
         let queuedCommandContext = EditorContext()
         queuedCommandContext.bind(to: webView, contentGeneration: coordinator.contentGeneration)
+        try await webView.evaluateJavaScript(nativeLoadProbe)
         var retainedOriginal: WKScriptMessage?
         var interceptReplacement = false
         let relay = EditorMessageRelay { controller, message in
@@ -502,8 +1281,8 @@ final class RichTextEditorReadinessTests: XCTestCase {
                 XCTAssertTrue(coordinator.parent.editorContext === replacementContext)
                 XCTAssertEqual(replacement, "<p>Replacement</p>")
                 XCTAssertTrue(replacementWrites.isEmpty)
-                // B's actual setContent callback is held here. Deliver A on the
-                // same live WebView/main frame before allowing B to publish.
+                // B's load probe runs before its native completion. Deliver A
+                // on the same live WebView/main frame before B can publish.
                 coordinator.userContentController(controller, didReceive: retainedOriginal)
                 XCTAssertEqual(replacement, "<p>Replacement</p>")
                 XCTAssertTrue(replacementWrites.isEmpty, "A must never transiently overwrite B")
@@ -564,6 +1343,7 @@ final class RichTextEditorReadinessTests: XCTestCase {
         let webView = try XCTUnwrap(context.webView)
         let coordinator = try XCTUnwrap(webView.navigationDelegate as? RichTextEditorView.Coordinator)
         var didRevert = false
+        try await webView.evaluateJavaScript(nativeLoadProbe)
         let relay = EditorMessageRelay { controller, message in
             if !didRevert, (message.body as? [String: Any])?["html"] as? String == "<p>Temporary</p>" {
                 didRevert = true
@@ -604,6 +1384,15 @@ final class RichTextEditorReadinessTests: XCTestCase {
         defer { mounted.close() }
         let webView = try XCTUnwrap(context.webView)
         let coordinator = try XCTUnwrap(webView.navigationDelegate as? RichTextEditorView.Coordinator)
+        let probe = nativeLoadProbe
+        let readinessRelay = EditorMessageRelay { controller, message in
+            // Install the probe before forwarding readiness, so initialization
+            // cannot race a user script added to an already loading web view.
+            webView.evaluateJavaScript(probe) { _, error in
+                XCTAssertNil(error)
+                coordinator.userContentController(controller, didReceive: message)
+            }
+        }
         var retainedOriginal: WKScriptMessage?
         let relay = EditorMessageRelay { controller, message in
             if retainedOriginal == nil,
@@ -611,16 +1400,21 @@ final class RichTextEditorReadinessTests: XCTestCase {
                (message.body as? [String: Any])?["contentGeneration"] as? String == coordinator.contentGeneration {
                 XCTAssertFalse(coordinator.isEditorReady)
                 retainedOriginal = message
-                // The initial setContent has executed, but its normalization
+                // The initial load has executed, but its normalization
                 // completion has not published readiness or a binding value.
                 content = "<p>Replacement during initialization</p>"
             }
             coordinator.userContentController(controller, didReceive: message)
         }
         let controller = webView.configuration.userContentController
+        controller.removeScriptMessageHandler(forName: "editorReady")
+        controller.add(readinessRelay, name: "editorReady")
         controller.removeScriptMessageHandler(forName: "contentChanged")
         controller.add(relay, name: "contentChanged")
-        defer { controller.removeScriptMessageHandler(forName: "contentChanged") }
+        defer {
+            controller.removeScriptMessageHandler(forName: "editorReady")
+            controller.removeScriptMessageHandler(forName: "contentChanged")
+        }
         await fulfillment(of: [ready], timeout: 15)
         let oldMessage = try XCTUnwrap(retainedOriginal)
         XCTAssertEqual(content, "<p>Replacement during initialization</p>")
@@ -629,7 +1423,6 @@ final class RichTextEditorReadinessTests: XCTestCase {
         let rendered = try await webView.evaluateJavaScript("window.getContent()") as? String
         XCTAssertEqual(rendered, content)
     }
-
 
     @MainActor
     func testHostedHTMLContentReloadsCanonicallyEquivalentURLBytes() async throws {
@@ -988,7 +1781,9 @@ final class RichTextEditorReadinessTests: XCTestCase {
                 bridgeGeneration: '\(coordinator.bridgeGeneration)',
                 contentGeneration: '\(coordinator.contentGeneration)', html: '<p>Retired</p>'
             });
-            window.webkit.messageHandlers.editorReady.postMessage({ bridgeGeneration: '\(coordinator.bridgeGeneration)' });
+            window.webkit.messageHandlers.editorReady.postMessage({
+                bridgeGeneration: '\(coordinator.bridgeGeneration)', pageGeneration: 'captured-page'
+            });
             window.webkit.messageHandlers.heightChanged.postMessage(123);
             </script>
             """
